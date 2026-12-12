@@ -43,11 +43,21 @@ UPDATE_FILAMENT_INFORMATION SLOT=<n> COLOR='<hex>' VENDOR='<vendor>' FILAMENT='<
 ```
 
 - **Colour:** the spool's colour, exactly. The Box keeps any colour, not only the touchscreen's 24 presets.
-- **Vendor and filament:** the printer only accepts filaments from its own list (QIDI, Generic, Bambu, HATCHBOX, Overture and Polymaker on a Q2), so the driver picks the closest one. It uses the spool's brand when the printer knows it ("Bambu Lab" is Bambu), and the filament of the same material, with words in the spool's name such as Matte, Silk or + choosing between them. Other brands get the Generic filament of that material, and a material without a Generic one gets any vendor's, QIDI first. A material the printer doesn't list at all, such as PVA, leaves the slot as it is.
+- **Vendor and filament:** the printer only accepts filaments from its own list (QIDI, Generic, Bambu, HATCHBOX, Overture and Polymaker on a stock Q2), so the driver picks the closest one. It uses the spool's brand when the printer knows it ("Bambu Lab" is Bambu), and the filament of the same material, with words in the spool's name such as Matte, Silk or + choosing between them. Other brands get the Generic filament of that material, and a material without a Generic one gets any vendor's, QIDI first. A material the printer doesn't list at all, such as PVA, leaves the slot as it is.
 - It isn't sent during a print, and a failed command never undoes the assignment. The driver's health shows the last result as `last_printer_update`.
 - Turn it off with **Set slot filament on the printer** in the printer's settings.
 
-The list is a copy of the printer's `filament-0.4.json` (in `qidi_box/catalog.py`). If a firmware update adds filaments, they can be added there.
+### The printer's filament list
+
+The touchscreen and the Box both read `/home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json` on the printer. Moonraker can't serve that file, so the driver has a built-in copy (`qidi_box/catalog.py`): QIDI's stock list, plus the Bambu, Elegoo, Creality and Eryone filaments from the example below.
+
+**Adding your own vendors and filaments.** You can add entries to that file on the printer (QIDI doesn't support this, it needs write access to QIDI_Client's files, and a firmware update may put the stock file back). Each entry is keyed `"<vendor> <name>"`. Copy an entry of the same material, then change `filament_vendor` and give it a `filament_id` no other entry uses, e.g.:
+
+```json
+"Elegoo PLA Matte": { "type": "PLA", "filament_id": "QFL41", "filament_vendor": "Elegoo", "nozzle_temperature": [190, 240], ... }
+```
+
+Restart the printer so the touchscreen and Klipper load it. Then keep a copy of the whole file in Moonraker's config folder at `filament_custom/filament-0.4.json` (setting **Printer filament list**). The driver reads that copy each time you assign a spool, so your filaments are matched without a driver update. The name sent is the part after the vendor (`FILAMENT='PLA Matte'`), and the vendor is matched to the spool's brand (FilaMan's "ELEGOO" is Elegoo). Without the copy, or if it can't be read, the built-in list is used. The driver's health shows which as `filament_list_source`.
 
 ## Install
 

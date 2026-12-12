@@ -25,7 +25,7 @@ from app.plugins.base import BaseDriver
 from app.services.spool_service import SpoolService
 from sqlalchemy import select
 
-from .catalog import match
+from .catalog import Catalog, match, parse_printer_list
 from .usage import Report, UsageTracker, length_to_grams, parse_slot
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,9 @@ RESTORE_WATCH_SECONDS = 600.0
 SETTLE_SECONDS = 60.0
 SLOTS_PER_BOX = 4
 STEPPER_RE = re.compile(r"^box_stepper slot(\d+)$")
+# Where a printer with an extended filament list keeps a copy Moonraker can serve
+# (the list itself, in QIDI_Client's resources, is outside Moonraker's file roots).
+DEFAULT_FILAMENT_LIST = "filament_custom/filament-0.4.json"
 
 
 def _slot_name(slot: int) -> str:
@@ -114,6 +117,10 @@ class Driver(BaseDriver):
         self._emitted: dict[int, dict[str, Any]] | None = None
         self._unassigned_mm = 0.0
         self._update_printer = config.get("update_printer_slots", True) is not False
+        self._filament_list = str(
+            config.get("printer_filament_list") or DEFAULT_FILAMENT_LIST
+        ).strip().lstrip("/")
+        self._filament_list_source = "built-in"
         self._last_printer_update: dict[str, Any] | None = None
 
     def validate_config(self) -> None:
@@ -413,10 +420,13 @@ class Driver(BaseDriver):
             spool = await SpoolService(db).get_spool(spool_id)
         filament = getattr(spool, "filament", None)
         manufacturer = getattr(getattr(filament, "manufacturer", None), "name", "") or ""
+        catalog = await self._printer_catalog()
+        result["catalog"] = self._filament_list_source
         found = match(
             manufacturer,
             str(getattr(filament, "designation", "") or ""),
             str(getattr(filament, "material_type", "") or ""),
+            catalog,
         )
         if found is None:
             result["skipped"] = "material not on the printer"
@@ -439,6 +449,32 @@ class Driver(BaseDriver):
             return
         result["ok"] = True
         logger.info("Set %s on the printer to %s %s #%s", _slot_name(slot), vendor, name, color.upper())
+
+    async def _printer_catalog(self) -> Catalog | None:
+        """The printer's own filament list, if it keeps a copy in its config folder.
+
+        Read on each assignment, so filaments added on the printer are used without
+        a driver update. None (use the built-in copy) when there is no copy or it
+        can't be read.
+        """
+        if not self._filament_list:
+            self._filament_list_source = "built-in"
+            return None
+        try:
+            response = await self._client.get(
+                f"{self._url}/server/files/config/{quote(self._filament_list)}"
+            )
+            if response.status_code == 404:
+                self._filament_list_source = "built-in"
+                return None
+            response.raise_for_status()
+            catalog = parse_printer_list(response.json())
+        except Exception as err:
+            self._filament_list_source = "built-in"
+            logger.warning("Couldn't read the printer's filament list: %s", str(err) or type(err).__name__)
+            return None
+        self._filament_list_source = "printer" if catalog else "built-in"
+        return catalog
 
     # ------------------------------------------------------------------ #
     # Charging spools                                                     #
@@ -532,6 +568,8 @@ class Driver(BaseDriver):
             "last_error": self._last_error,
             "last_success_at": self._last_success_at,
             "last_printer_update": self._last_printer_update,
+            "printer_filament_list": self._filament_list or None,
+            "filament_list_source": self._filament_list_source,
         }
 
     async def get_display_state(self) -> dict[str, Any] | None:
