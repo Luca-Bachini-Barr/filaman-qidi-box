@@ -8,8 +8,8 @@ know could leave the slot without a filament, so only names from here are sent.
 
 The stock list can be extended on the printer (see the README). The driver then
 reads the printer's own list through Moonraker (`parse_printer_list`) and matches
-against that; this copy is used when it can't. It holds QIDI's stock list plus the
-filaments the README's example adds (Bambu, Elegoo, Creality and Eryone).
+against that; this copy is used when it can't. It holds only QIDI's stock list, so
+a printer that hasn't been extended is never sent a filament it doesn't have.
 """
 
 from __future__ import annotations
@@ -64,38 +64,27 @@ PRINTER_FILAMENTS: dict[str, list[tuple[str, str]]] = {
         ("PLA+", "PLA"),
         ("TPU 95A", "TPU"),
     ],
-    "Bambu": [
-        ("ABS", "ABS"),
-        ("PETG", "PETG"),
-        ("PLA", "PLA"),
-        ("PLA Matte", "PLA"),
-        ("PLA Silk+", "PLA"),
-        ("PLA Translucent", "PLA"),
-    ],
+    "Bambu": [("ABS", "ABS"), ("PETG", "PETG"), ("PLA", "PLA")],
     "HATCHBOX": [("ABS", "ABS"), ("PETG", "PETG"), ("PLA", "PLA")],
     "Overture": [("ABS", "ABS"), ("PLA", "PLA")],
     "Polymaker": [("ABS", "ABS"), ("PLA", "PLA"), ("PLA-HT", "PLA")],
-    "Elegoo": [
-        ("PLA", "PLA"),
-        ("PLA Matte", "PLA"),
-        ("PLA Wood", "PLA"),
-        ("PLA+", "PLA"),
-        ("PETG", "PETG"),
-        ("TPU 95A", "TPU"),
-    ],
-    "Creality": [("PLA", "PLA"), ("PETG", "PETG")],
-    "Eryone": [("PLA", "PLA"), ("PLA Matte", "PLA")],
 }
 
 Catalog = dict[str, list[tuple[str, str]]]
+
+
+def _sendable(text: str) -> bool:
+    """Not blank, and safe to put between single quotes in a G-code line."""
+    return bool(text.strip()) and not any(c in text for c in "'\"\r\n")
 
 
 def parse_printer_list(data: object) -> Catalog | None:
     """The printer's filament-0.4.json as {vendor: [(name, type)]}, or None.
 
     Entries are keyed "<vendor> <name>" and carry filament_vendor and type. The
-    name sent as FILAMENT= is the key without the vendor. Names with a quote or
-    line break are skipped, as they can't be sent in G-code.
+    name sent as FILAMENT= is the key without the vendor. Entries with an empty
+    vendor, name or type, or a quote or line break in any of them, are skipped:
+    the vendor and name are sent quoted in G-code.
     """
     if not isinstance(data, dict):
         return None
@@ -105,10 +94,10 @@ def parse_printer_list(data: object) -> Catalog | None:
             continue
         vendor = entry.get("filament_vendor")
         kind = entry.get("type")
-        if not isinstance(vendor, str) or not isinstance(kind, str) or not vendor:
+        if not isinstance(vendor, str) or not isinstance(kind, str):
             continue
         name = key[len(vendor) + 1 :] if key.startswith(vendor + " ") else key
-        if not name or "'" in name or "\n" in name:
+        if not all(_sendable(value) for value in (vendor, name, kind)):
             continue
         catalog.setdefault(vendor, []).append((name, kind))
     return catalog or None
@@ -167,7 +156,7 @@ def match(
     catalog = catalog or PRINTER_FILAMENTS
     material = material or ""
     vendor = _vendor_for(manufacturer or "", catalog)
-    for candidate in dict.fromkeys([vendor, "Generic", *catalog]):
+    for candidate in dict.fromkeys([vendor, "Generic", "QIDI", *catalog]):
         name = _best(catalog.get(candidate, []), material, designation or "")
         if name:
             return candidate, name

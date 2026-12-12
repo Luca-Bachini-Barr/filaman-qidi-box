@@ -117,9 +117,11 @@ class Driver(BaseDriver):
         self._emitted: dict[int, dict[str, Any]] | None = None
         self._unassigned_mm = 0.0
         self._update_printer = config.get("update_printer_slots", True) is not False
-        self._filament_list = str(
-            config.get("printer_filament_list") or DEFAULT_FILAMENT_LIST
-        ).strip().lstrip("/")
+        # Left out: the default copy. Set but blank: don't read the printer's list.
+        filament_list = config.get("printer_filament_list")
+        if filament_list is None:
+            filament_list = DEFAULT_FILAMENT_LIST
+        self._filament_list = str(filament_list).strip().lstrip("/")
         self._filament_list_source = "built-in"
         self._last_printer_update: dict[str, Any] | None = None
 
@@ -434,6 +436,17 @@ class Driver(BaseDriver):
             return
         vendor, name = found
         result.update(vendor=vendor, filament=name, color=color.upper())
+        # The lookups above wait on the database and Moonraker: a print may have
+        # started, or the slot been given another spool, in the meantime.
+        if self._tracker.in_job:
+            result["skipped"] = "printing"
+            return
+        if self._assigned.get(slot) != spool_id:
+            result["skipped"] = "slot reassigned"
+            return
+        if any(c in vendor + name for c in "'\"\r\n"):
+            result["skipped"] = "name can't be sent"
+            return
         script = (
             f"UPDATE_FILAMENT_INFORMATION SLOT={slot} COLOR='{color.upper()}' "
             f"VENDOR='{vendor}' FILAMENT='{name}'"
