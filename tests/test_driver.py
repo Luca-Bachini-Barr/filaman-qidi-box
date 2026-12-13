@@ -2967,3 +2967,87 @@ def test_the_setups_restarts_are_owed_before_its_result_files_go(world, monkeypa
     assert seen == [{"setup": ["klipper", "moonraker"]}]
     assert driver.health()["last_printer_setup"]["result"] == "done"
     assert driver.health()["restarts_owed"] is None
+
+
+def test_restarts_owed_meanwhile_are_saved_even_if_the_printer_had_some(world, monkeypatch):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"]}}
+    driver = syncing(world, monkeypatch, [])
+    driver._reload_owed.add("klipper")  # owed before the state could be read
+    run(driver._save_owed(strict=True))
+    assert world.uploads[STATE]["restarts_owed"] == {"reload": ["klipper", "touchscreen"]}
+
+
+def test_a_failed_save_is_tried_again_at_the_next_check(world, monkeypatch):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"]}}
+    driver = syncing(world, monkeypatch, [])
+    run(driver._poll())
+    world.fail_state_upload = True
+    run(driver._sync_safely())  # the touchscreen restart works; saving that doesn't
+    assert driver.health()["restarts_owed"] is None
+    assert world.uploads[STATE]["restarts_owed"] == {"reload": ["touchscreen"]}
+    world.fail_state_upload = False
+    run(driver._sync_safely())
+    assert "restarts_owed" not in world.uploads[STATE]
+
+
+def test_an_owed_touchscreen_restart_is_done_with_the_sync_off(world, monkeypatch, clock):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"]}}
+    driver = world.driver(auto_setup=True)  # sync_filaments off
+    monkeypatch.setattr(module.asyncio, "sleep", _no_sleep)
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert "qidi-client" in world.restarted
+    assert driver.health()["restarts_owed"] is None
+
+
+def test_setup_results_are_kept_if_the_restarts_owed_cant_be_saved(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    before = []
+
+    def from_the_cleanup_on():
+        world.fail_state_upload = True
+        before.append(len(world.deleted))  # the old result file went before the run
+
+    world.on_shell = from_the_cleanup_on
+    with contextlib.suppress(Exception):  # the sync after it can't save either
+        run(driver._sync_safely())
+    cleaned = world.deleted[before[0]:]
+    assert "klipper-macros-qd/zz_filaman_setup.cfg" in cleaned
+    assert "filament_custom/filaman-setup.sh" in cleaned
+    assert not any("filaman-setup.txt" in path for path in cleaned)
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "failed" and setup["cleaned_up"] is False
+
+
+def test_an_owed_klipper_restart_removes_a_cut_off_setups_command_first(world, monkeypatch, clock):
+    macro = "klipper-macros-qd/zz_filaman_setup.cfg"
+    world.uploads[macro] = "# Written by the FilaMan QIDI Box plugin for a one-off setup, and deleted again.\n"
+    world.uploads[STATE] = {"restarts_owed": {"setup": ["klipper"]}}
+    driver = setting_up(world, monkeypatch, clock)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    order = []
+    delete, restart = driver._delete, driver._restart_klipper
+
+    async def watch_delete(path):
+        order.append(("delete", path))
+        await delete(path)
+
+    async def watch_restart(*args, **kwargs):
+        order.append(("restart", "klipper"))
+        return await restart(*args, **kwargs)
+
+    driver._delete, driver._restart_klipper = watch_delete, watch_restart
+    run(driver._sync_safely())
+    assert order.index(("delete", macro)) < order.index(("restart", "klipper"))
+    assert driver.health()["restarts_owed"] is None
+
+
+def test_an_owed_restart_that_keeps_failing_isnt_tried_every_poll(world, monkeypatch, clock):
+    world.uploads[STATE] = {"restarts_owed": {"setup": ["klipper"]}}
+    driver = setting_up(world, monkeypatch, clock)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    world.fail_klipper_restart = True
+    run(driver._sync_safely())
+    run(driver._sync_safely())
+    assert driver.health()["restarts_owed"] == {"setup": ["klipper"]}
+    assert driver._next_restart_due > module.time.monotonic()
