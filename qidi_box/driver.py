@@ -859,13 +859,29 @@ class Driver(BaseDriver):
             try:
                 return await self._maybe_sync(force)
             except asyncio.CancelledError:
+                if self._last_sync and self._last_sync.get("running"):
+                    self._last_sync["result"] = "stopped before it finished"
                 raise
             except Exception as err:
                 message = str(err) or type(err).__name__
                 logger.warning("QIDI Box printer %s: filament sync: %s", self.printer_id, message)
                 self._last_sync = {"at": datetime.now(UTC).isoformat(), "result": "failed", "error": message}
+                if force:
+                    self._last_sync["asked_for"] = True
                 self._next_sync = time.monotonic() + SYNC_RETRY_SECONDS
                 raise
+            finally:
+                # Only a finished check's record lacks "running".
+                if self._last_sync:
+                    self._last_sync.pop("running", None)
+
+    async def _button_sync(self) -> dict[str, Any] | None:
+        """The button's check, recorded even if it found the printer busy."""
+        record = await self._sync_safely(force=True)
+        if record is None:
+            self._last_sync = {"at": datetime.now(UTC).isoformat(),
+                               "result": "printer busy, will retry", "asked_for": True}
+        return record
 
     async def sync_filaments_now(self) -> dict[str, Any]:
         """The printer page's "Sync filaments now" button: check straight away.
@@ -885,14 +901,14 @@ class Driver(BaseDriver):
             raise RuntimeError("The printer is busy; try again when it's idle")
         if self._sync_task and not self._sync_task.done():
             raise RuntimeError("A filament sync is already running")
-        self._sync_task = asyncio.create_task(self._sync_safely(force=True))
+        task = self._sync_task = asyncio.create_task(self._button_sync())
         # A failure after the button has returned is in last_filament_sync; this
         # only keeps asyncio from reporting it as never retrieved.
-        self._sync_task.add_done_callback(_retrieve)
-        done, _ = await asyncio.wait({self._sync_task}, timeout=BUTTON_WAIT_SECONDS)
+        task.add_done_callback(_retrieve)
+        done, _ = await asyncio.wait({task}, timeout=BUTTON_WAIT_SECONDS)
         if not done:
             return {"result": "running", "detail": "see last_filament_sync"}
-        record = self._sync_task.result()
+        record = task.result()
         if record is None:
             raise RuntimeError("The printer is busy; try again when it's idle")
         result = str(record.get("result") or "")
@@ -935,7 +951,9 @@ class Driver(BaseDriver):
         self._next_sync = time.monotonic() + SYNC_RETRY_SECONDS
         if not self._idle():
             return None
-        record: dict[str, Any] = {"at": datetime.now(UTC).isoformat()}
+        record: dict[str, Any] = {"at": datetime.now(UTC).isoformat(), "running": True}
+        if force:
+            record["asked_for"] = True
         self._last_sync = record
         if self._sync_paused(record):
             return record
@@ -1142,12 +1160,12 @@ class Driver(BaseDriver):
             raise RuntimeError("The printer is busy; try again when it's idle")
         if self._setup_task and not self._setup_task.done():
             raise RuntimeError("The printer is already being set up")
-        self._setup_task = asyncio.create_task(self._button_setup())
-        self._setup_task.add_done_callback(_retrieve)
-        done, _ = await asyncio.wait({self._setup_task}, timeout=BUTTON_WAIT_SECONDS)
+        task = self._setup_task = asyncio.create_task(self._button_setup())
+        task.add_done_callback(_retrieve)
+        done, _ = await asyncio.wait({task}, timeout=BUTTON_WAIT_SECONDS)
         if not done:
             return {"result": "running", "detail": "see last_printer_setup"}
-        record = self._setup_task.result()
+        record = task.result()
         if record.get("result") != "done":
             raise RuntimeError(f"Printer setup: {record.get('error') or record.get('result')}")
         return record

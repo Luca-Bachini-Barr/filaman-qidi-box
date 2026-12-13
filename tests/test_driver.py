@@ -1482,7 +1482,8 @@ def test_a_long_sync_carries_on_after_the_button_returns(world, monkeypatch):
 
     answer, record = run(press())
     assert answer == {"result": "running", "detail": "see last_filament_sync"}
-    assert record["result"] == "added"
+    assert record["result"] == "added" and record["asked_for"] is True
+    assert "running" not in record  # finished
     assert driver.health()["last_filament_sync"]["result"] == "added"
     assert world.restarted == ["qidi-client", "klipper"]
 
@@ -1528,6 +1529,60 @@ def test_stopping_the_driver_ends_a_running_sync(world, monkeypatch):
         return driver._sync_task
 
     assert run(press()).cancelled()
+
+
+def test_a_sync_that_finds_the_printer_busy_after_the_button_returns_is_recorded(world, monkeypatch):
+    monkeypatch.setattr(module, "BUTTON_WAIT_SECONDS", 0)
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    run(driver._poll())
+    before = driver.health()["last_filament_sync"]
+
+    async def press():
+        release = asyncio.Event()
+        real = driver._sync_safely
+
+        async def late(force=False):
+            await release.wait()
+            # A print started between the click and the check.
+            driver._tracker._in_job = True
+            return await real(force)
+
+        driver._sync_safely = late
+        answer = await driver.sync_filaments_now()
+        release.set()
+        await driver._sync_task
+        return answer
+
+    assert run(press())["result"] == "running"
+    record = driver.health()["last_filament_sync"]
+    assert record is not before
+    assert record["result"] == "printer busy, will retry" and record["asked_for"] is True
+
+
+def test_a_stopped_sync_says_so(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    driver._connected = True
+    run(driver._poll())
+
+    async def go():
+        started = asyncio.Event()
+
+        async def stuck():
+            started.set()
+            await asyncio.Event().wait()
+
+        driver._owned_filaments = stuck
+        task = asyncio.create_task(driver._sync_safely(force=True))
+        await started.wait()
+        assert driver._last_sync["running"] is True
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    run(go())
+    record = driver.health()["last_filament_sync"]
+    assert record["result"] == "stopped before it finished" and "running" not in record
 
 
 def test_the_button_is_busy_with_nothing_to_add_when_a_print_just_started(world, monkeypatch):
