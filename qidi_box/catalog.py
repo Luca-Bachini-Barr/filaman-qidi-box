@@ -105,12 +105,13 @@ def parse_printer_list(data: object) -> Catalog | None:
 def base_material(material: str) -> tuple[str, bool]:
     """FilaMan's material as the printer's type, and whether it is a "+" grade.
 
-    "PLA+/Pro" is PLA+, "ABS+" is ABS+, "petg" is PETG.
+    "PLA+/Pro" is PLA+, "ABS+" is ABS+, "petg" is PETG. A compound material such
+    as "PC/ABS-FR" keeps its slash, and matches the printer's "PC-ABS-FR".
     """
-    text = (material or "").strip()
+    text = (material or "").strip().upper()
     plus = "+" in text
-    base = re.split(r"[+/\s]", text, maxsplit=1)[0].upper()
-    return base, plus
+    text = re.sub(r"\s*/\s*PRO$", "", text).replace("+", "").strip()
+    return text, plus
 
 
 # Each vendor's everyday filament, picked when nothing in the spool's name says more.

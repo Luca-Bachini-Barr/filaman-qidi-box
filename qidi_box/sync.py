@@ -29,10 +29,14 @@ from .catalog import (
 
 # Words in a FilaMan name that make a different filament, not a different colour.
 FINISH_WORDS = (
-    "matte", "silk", "translucent", "transparent", "wood", "galaxy", "marble", "glow",
-    "metal", "sparkle", "rainbow", "cf", "gf", "aero", "hf", "85a", "90a", "95a",
+    "matte", "silk", "satin", "translucent", "transparent", "wood", "galaxy", "marble",
+    "glow", "metal", "metallic", "sparkle", "rainbow", "tough", "rapido", "hyper", "hs",
+    "lite", "cf", "gf", "aero", "hf", "85a", "90a", "95a",
 )
-_UPPER = {"cf", "gf", "hf"}
+_UPPER = {"cf", "gf", "hf", "hs"}
+# Vendors whose entry a new filament may copy settings from: its own, then Generic,
+# then QIDI's, which are the printer maker's settings for that material.
+TEMPLATE_VENDORS = ("Generic", "QIDI")
 # New entries get ids from here up, then any free QFL number.
 FIRST_NEW_ID = 72
 NOZZLE_RANGE = (150, 350)
@@ -53,6 +57,7 @@ class Owned:
 class Plan:
     data: dict[str, Any]
     added: list[dict[str, str]] = field(default_factory=list)
+    present: list[dict[str, str]] = field(default_factory=list)
     skipped: list[dict[str, str]] = field(default_factory=list)
 
 
@@ -97,8 +102,8 @@ def printer_vendor(manufacturer: str, data: dict[str, Any]) -> str | None:
     return first.capitalize() if first.isupper() and len(first) > 3 else first
 
 
-def _covered(entries: list[tuple[str, str]], kind: str, name: str) -> bool:
-    """Whether the vendor already has this filament, by its distinguishing words.
+def _covering(entries: list[tuple[str, str]], kind: str, name: str) -> str | None:
+    """The vendor's entry that already is this filament, by its distinguishing words.
 
     QIDI's "PLA Matte Basic" covers a matte QIDI PLA: "basic" is each vendor's
     everyday filament, not a finish.
@@ -108,18 +113,24 @@ def _covered(entries: list[tuple[str, str]], kind: str, name: str) -> bool:
         if _key(entry_kind) != _key(kind):
             continue
         if (_words(entry_name) - _words(entry_kind)) - _DEFAULT_WORDS == wanted - _DEFAULT_WORDS:
-            return True
-    return False
+            return entry_name
+    return None
 
 
 def _template(data: dict[str, Any], vendor: str, kind: str) -> dict[str, Any] | None:
-    """An entry to copy settings from: the vendor's own of that type, else Generic's, else any."""
-    entries = [e for e in data.values() if isinstance(e, dict) and e.get("type") == kind]
-    for wanted in (vendor, "Generic"):
+    """An entry of this type to copy settings from, by TEMPLATE_VENDORS, or None.
+
+    Types compare as the matcher does, so FilaMan's "PC/ABS-FR" finds "PC-ABS-FR".
+    """
+    entries = [
+        e for e in data.values()
+        if isinstance(e, dict) and isinstance(e.get("type"), str) and _key(e["type"]) == _key(kind)
+    ]
+    for wanted in (vendor, *TEMPLATE_VENDORS):
         for entry in entries:
             if entry.get("filament_vendor") == wanted:
                 return entry
-    return entries[0] if entries else None
+    return None
 
 
 def _free_ids(data: dict[str, Any]):
@@ -143,7 +154,8 @@ def plan(data: dict[str, Any], owned: list[Owned]) -> Plan:
     """The printer's list with an entry for each owned filament it lacks.
 
     `data` is left unchanged. Each addition and each filament that can't be added
-    (no type the printer knows, no free id, a name that can't be sent) is listed.
+    (no type the printer knows, no free id, a name that can't be sent) is listed,
+    as is each one the list already has (`present`, with the entry it matches).
     """
     result = Plan(data=copy.deepcopy(data))
     ids = _free_ids(result.data)
@@ -151,25 +163,32 @@ def plan(data: dict[str, Any], owned: list[Owned]) -> Plan:
         label = f"{item.manufacturer} {item.designation}".strip()
         vendor = printer_vendor(item.manufacturer, result.data)
         if vendor is None:
-            continue  # Generic or no brand: the Generic entries already cover it
+            result.skipped.append({"filament": label, "reason": "Generic or no brand"})
+            continue
         kind, name = printer_name(item.designation, item.material)
         catalog = parse_printer_list(result.data) or {}
-        if _covered(catalog.get(vendor, []), kind, name):
-            continue
-        key = f"{vendor} {name}"
-        if not (_sendable(vendor) and _sendable(name)) or key in result.data:
-            result.skipped.append({"filament": label, "reason": "name can't be used"})
+        covering = _covering(catalog.get(vendor, []), kind, name)
+        if covering:
+            result.present.append({"filament": label, "as": f"{vendor} {covering}"})
             continue
         template = _template(result.data, vendor, kind)
         if template is None:
-            result.skipped.append({"filament": label, "reason": f"printer has no {kind} filament"})
+            result.skipped.append(
+                {"filament": label, "reason": f"no {vendor}, Generic or QIDI {kind} entry to copy"}
+            )
+            continue
+        # The printer's own spelling of the type: "PC-ABS-FR", not FilaMan's "PC/ABS-FR".
+        name = template["type"] + name[len(kind):]
+        key = f"{vendor} {name}"
+        if not (_sendable(vendor) and _sendable(name)) or key in result.data:
+            result.skipped.append({"filament": label, "reason": "name can't be used"})
             continue
         new_id = next(ids, None)
         if new_id is None:
             result.skipped.append({"filament": label, "reason": "no free filament id"})
             continue
         entry = copy.deepcopy(template)
-        entry.update(type=kind, filament_id=new_id, filament_vendor=vendor)
+        entry.update(filament_id=new_id, filament_vendor=vendor)
         nozzle = _nozzle(item)
         if nozzle:
             entry["nozzle_temperature"] = nozzle

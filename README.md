@@ -66,20 +66,26 @@ With **Add my filaments to the printer** turned on, the driver checks the printe
 
 - **Vendor:** the printer's vendor for the spool's brand ("ELEGOO" is Elegoo). For a brand the printer doesn't know, it uses the brand's first word, in title case if it's all capitals ("SUNLU" becomes Sunlu). QIDI Studio sends only a preset's first word as its vendor.
 - **Name:** the material plus the words in the spool's name that make it a different filament (Matte, Silk+, Translucent, Wood, Galaxy, CF, 95A…), never its colour. "Matte Dark Green" PLA becomes `PLA Matte`, and FilaMan's "PLA+/Pro" becomes `PLA+`.
-- **Settings:** copied from the vendor's own entry of that material, otherwise from Generic's. The nozzle temperatures come from FilaMan when they're set, and the id is the next free `QFL` number from QFL72.
-- **Skipped:** a filament the vendor already has, a Generic or unbranded one, and one whose material the printer has no entry for (e.g. PA6).
+- **Settings:** copied from the vendor's own entry of that material, otherwise from Generic's, otherwise from QIDI's (the printer maker's settings for that material), never from another brand's. The type is the printer's spelling (FilaMan's "PC/ABS-FR" is `PC-ABS-FR`). The nozzle temperatures come from FilaMan when they're set, and the id is the next free `QFL` number from QFL72.
+- **Not added:** a filament the vendor already has (listed in the health as `present`, with the entry it matches). Also skipped, with a reason: a Generic or unbranded one, and one with no vendor, Generic or QIDI entry of its material to copy (e.g. PA6).
 
-It then writes the list back through Moonraker, keeping the old one as `filament-0.4.previous.json`. It then restarts the touchscreen app, then Klipper, so the touchscreen shows the new filaments and the Box accepts them. To check straight away rather than wait up to 10 minutes, reconnect the printer in FilaMan: the driver checks when it starts. All of this happens only while no print is running, and it checks again just before restarting anything. The driver's health shows the last check as `last_filament_sync`.
+It then writes the list back through Moonraker, keeping the old one as `filament-0.4.previous.json`. It then restarts the touchscreen app, then Klipper, so the touchscreen shows the new filaments and the Box accepts them. To check straight away rather than wait up to 10 minutes, reconnect the printer in FilaMan: the driver checks when it starts. All of this happens only while no print is running. It asks the printer again just before writing the list and before restarting Klipper. If a print has started by then, Klipper's restart waits for the next check. A Klipper restart that fails, or doesn't come back within 90 seconds, is retried at the next check, which comes a minute later after any failure. Before writing, it reads the list again and plans against that, so an edit made in the meantime is kept. The driver's health shows the last check as `last_filament_sync`.
 
 **One-time printer setup (Q2).** Moonraker can only write inside its own folders, and it may only restart services listed in `moonraker.asvc`. So, as the `qidi` user (e.g. with a temporary `gcode_shell_command`):
 
 ```sh
-cp /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json \
-   /home/qidi/printer_data/config/filament_custom/filament-0.4.json
-ln -sfn /home/qidi/printer_data/config/filament_custom/filament-0.4.json \
-   /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json
-echo qidi-client >> /home/qidi/printer_data/moonraker.asvc
+set -e
+LIVE=/home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json
+COPY=/home/qidi/printer_data/config/filament_custom/filament-0.4.json
+mkdir -p "$(dirname "$COPY")"
+[ -L "$LIVE" ] || cp -p "$LIVE" "$COPY"
+python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$COPY"
+ln -sfn "$COPY" "$LIVE"
+grep -qx qidi-client /home/qidi/printer_data/moonraker.asvc ||
+  echo qidi-client >> /home/qidi/printer_data/moonraker.asvc
 ```
+
+`set -e` stops at the first failure, so the link is only made once the copy is there and reads as JSON.
 
 Then restart Moonraker. A firmware update may put a plain file back in place of the link. The driver then still writes its copy, but the printer stops seeing additions, so redo the link. Without the `moonraker.asvc` line, the new filaments still work at once, but the touchscreen shows them only after the printer is next switched on.
 

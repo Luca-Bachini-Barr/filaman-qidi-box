@@ -22,13 +22,15 @@ LIST = {
     "Elegoo PLA": entry("Elegoo", "PLA", "QFL40"),
     "Elegoo PLA Matte": entry("Elegoo", "PLA", "QFL41"),
     "Bambu PLA Silk+": entry("Bambu", "PLA", "QFL34"),
+    "Polymaker PC-ABS-FR": entry("Polymaker", "PC-ABS-FR", "QFP09", (250, 270)),
 }
 
 
 @pytest.mark.parametrize(
     ("material", "expected"),
     [("PLA", ("PLA", False)), ("PLA+/Pro", ("PLA", True)), ("ABS+", ("ABS", True)),
-     ("petg", ("PETG", False)), ("", ("", False))],
+     ("petg", ("PETG", False)), ("", ("", False)), ("PC/ABS-FR", ("PC/ABS-FR", False)),
+     ("PLA / Pro", ("PLA", False))],
 )
 def test_base_material(material, expected):
     assert base_material(material) == expected
@@ -45,6 +47,8 @@ def test_base_material(material, expected):
         ("Brown", "PLA+/Pro", ("PLA", "PLA+")),
         ("Pumpkin Orange", "PLA", ("PLA", "PLA")),
         ("Matte matte Black", "PLA", ("PLA", "PLA Matte")),
+        ("Tough Black", "PLA", ("PLA", "PLA Tough")),
+        ("HS Grey", "PLA", ("PLA", "PLA HS")),
     ],
 )
 def test_printer_name(designation, material, expected):
@@ -76,8 +80,16 @@ def test_filaments_the_printer_has_are_left_alone():
         Owned("Generic", "Black", "PETG"),
     ]
     result = plan(LIST, owned)
-    assert result.added == [] and result.skipped == []
+    assert result.added == []
     assert result.data == LIST
+    assert result.present == [
+        {"filament": "ELEGOO Black", "as": "Elegoo PLA"},
+        {"filament": "ELEGOO Matte Black", "as": "Elegoo PLA Matte"},
+        {"filament": "QIDI Tech Matte Watermelon Red", "as": "QIDI PLA Matte Basic"},
+        {"filament": "QIDI Tech Red", "as": "QIDI PLA Basic"},
+        {"filament": "Bambu Lab Silk+ Purple", "as": "Bambu PLA Silk+"},
+    ]
+    assert result.skipped == [{"filament": "Generic Black", "reason": "Generic or no brand"}]
 
 
 def test_missing_filaments_are_added_from_a_similar_entry():
@@ -113,7 +125,28 @@ def test_vendor_entries_copy_the_vendors_own_settings():
 def test_materials_the_printer_lacks_are_skipped():
     result = plan(LIST, [Owned("Eryone", "Black", "PA6")])
     assert result.added == []
-    assert result.skipped == [{"filament": "Eryone Black", "reason": "printer has no PA6 filament"}]
+    assert result.skipped == [
+        {"filament": "Eryone Black", "reason": "no Eryone, Generic or QIDI PA6 entry to copy"}]
+
+
+def test_settings_are_never_copied_from_another_brand():
+    # Only Polymaker has PC-ABS-FR: an Eryone one isn't given Polymaker's settings.
+    result = plan(LIST, [Owned("Eryone", "Grey", "PC/ABS-FR")])
+    assert result.added == []
+    assert result.skipped[0]["reason"] == "no Eryone, Generic or QIDI PC/ABS-FR entry to copy"
+
+
+def test_compound_materials_keep_the_printers_type():
+    catalog = parse_printer_list(LIST)
+    assert match("Polymaker", "Grey", "PC/ABS-FR", catalog) == ("Polymaker", "PC-ABS-FR")
+    result = plan(LIST, [Owned("Polymaker", "Matte Grey", "PC/ABS-FR")])
+    assert [a["filament"] for a in result.added] == ["Polymaker PC-ABS-FR Matte"]
+    assert result.data["Polymaker PC-ABS-FR Matte"]["type"] == "PC-ABS-FR"
+
+
+def test_qidi_settings_are_used_when_there_is_no_generic_entry():
+    result = plan(LIST, [Owned("Eryone", "Black", "ASA")])
+    assert result.data["Eryone ASA"]["filament_dev_ams_drying_temperature"] == ["QIDI"]
 
 
 def test_ids_run_out():

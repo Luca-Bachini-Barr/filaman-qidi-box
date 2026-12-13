@@ -106,7 +106,12 @@ class World:
         self.during_list_fetch = None
         self.uploads = {}
         self.restarted = []
+        self.service_posts = []
         self.fail_touchscreen = False
+        self.fail_klipper_restart = False
+        # What /printer/info says after a restart, one per call, then "ready".
+        self.info_states = []
+        self.info_calls = 0
         monkeypatch.setattr(module, "async_session_maker", lambda: FakeSession(self))
         world = self
 
@@ -148,7 +153,8 @@ class World:
                 if world.status is None:
                     raise OSError("printer off")
                 if url.endswith("/printer/info"):
-                    return Response({"state": "ready"})
+                    world.info_calls += 1
+                    return Response({"state": world.info_states.pop(0) if world.info_states else "ready"})
                 if url.endswith("objects/list"):
                     return Response({"objects": world.objects})
                 if "/server/files/config/" in url:
@@ -171,9 +177,12 @@ class World:
                         world.filament_list = module.json.loads(body)
                     return Response("ok", status_code=201)
                 if url.endswith("/printer/restart"):
+                    if world.fail_klipper_restart:
+                        return Response(None, status_code=503)
                     world.restarted.append("klipper")
                     return Response("ok")
                 if "/machine/services/restart" in url:
+                    world.service_posts.append(url.rsplit("=", 1)[1])
                     if world.fail_touchscreen:
                         return Response(None, status_code=401)
                     world.restarted.append(url.rsplit("=", 1)[1])
@@ -1049,8 +1058,9 @@ async def _no_sleep(_seconds):
 
 
 def test_sync_is_off_unless_turned_on(world, monkeypatch):
-    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
-    driver._sync = False
+    syncing(world, monkeypatch, [])
+    driver = world.driver()
+    assert driver.health()["sync_filaments"] is False
     run(driver._poll())
     run(driver._maybe_sync())
     assert world.uploads == {} and world.restarted == []
@@ -1069,6 +1079,7 @@ def test_sync_adds_missing_filaments_and_reloads_the_printer(world, monkeypatch)
     assert written["Elegoo PETG Translucent"]["filament_id"] == "QFL72"
     assert written["Elegoo PETG Translucent"]["nozzle_temperature"] == [230, 250]
     assert world.restarted == ["qidi-client", "klipper"]
+    assert sync_present(driver) == [{"filament": "ELEGOO Grey", "as": "Elegoo PETG"}]
     sync = driver.health()["last_filament_sync"]
     assert sync["result"] == "added"
     assert sync["added"] == [{"filament": "Elegoo PETG Translucent", "id": "QFL72",
@@ -1122,9 +1133,125 @@ def test_sync_goes_on_if_the_touchscreen_cant_be_restarted(world, monkeypatch):
     world.fail_touchscreen = True
     run(driver._poll())
     run(driver._maybe_sync())
+    assert world.service_posts == ["qidi-client"]  # asked, and refused
     sync = driver.health()["last_filament_sync"]
     assert sync["result"] == "added" and sync["klipper_restarted"]
     assert sync["touchscreen_restarted"] is False
+    assert driver.health()["filament_reload_pending"] is False
+
+
+def sync_present(driver):
+    return driver.health()["last_filament_sync"]["present"]
+
+
+def test_sync_waits_for_klipper_to_be_ready(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    world.info_states = ["startup", "startup", "startup"]
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert world.info_calls == 4
+    assert driver.health()["last_filament_sync"]["klipper_restarted"] is True
+
+
+def test_a_failed_reload_is_retried_with_nothing_new_to_add(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    world.fail_klipper_restart = True
+    run(driver._poll())
+    run(driver._maybe_sync())
+    sync = driver.health()["last_filament_sync"]
+    assert sync["result"] == "written, Klipper restart failed, will retry"
+    assert driver.health()["filament_reload_pending"] is True
+    assert driver._next_sync - module.time.monotonic() <= module.SYNC_RETRY_SECONDS
+    # Next check: the list is up to date, but Klipper still has to load it.
+    world.fail_klipper_restart = False
+    world.restarted.clear()
+    driver._next_sync = 0.0
+    run(driver._maybe_sync())
+    sync = driver.health()["last_filament_sync"]
+    assert sync["added"] == [] and sync["result"] == "reloading"
+    assert world.restarted == ["qidi-client", "klipper"]
+    assert driver.health()["filament_reload_pending"] is False
+
+
+def test_a_klipper_that_never_comes_back_is_retried(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+
+    async def slow_sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(module.asyncio, "sleep", slow_sleep)
+    world.info_states = ["startup"] * 1000
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert driver.health()["last_filament_sync"]["klipper_restarted"] is False
+    assert driver.health()["filament_reload_pending"] is True
+
+
+def test_no_klipper_restart_if_a_print_started_since_the_last_poll(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    run(driver._poll())
+    # Started after the poll: only a fresh query of the printer shows it.
+    world.status = status(state="printing", used=1.0, loaded="slot0")
+    run(driver._maybe_sync())
+    assert world.uploads == {} and world.restarted == []
+    assert driver.health()["last_filament_sync"]["result"] == "printer busy, will retry"
+
+
+def test_klipper_restart_waits_if_a_print_starts_after_the_write(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    run(driver._poll())
+    upload = driver._upload
+
+    async def print_starts(folder, name, data):
+        await upload(folder, name, data)
+        if name == "filament-0.4.json":
+            world.status = status(state="printing", used=1.0, loaded="slot0")
+
+    driver._upload = print_starts
+    run(driver._maybe_sync())
+    assert "klipper" not in world.restarted
+    sync = driver.health()["last_filament_sync"]
+    assert sync["result"] == "written, Klipper restart waits for the print"
+    assert driver.health()["filament_reload_pending"] is True
+
+
+def test_an_edit_made_during_the_sync_is_kept(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    run(driver._poll())
+    owned = driver._owned_filaments
+
+    async def someone_edits():
+        world.filament_list = {**world.filament_list, "Elegoo PLA": {
+            "type": "PLA", "filament_id": "QFL72", "filament_vendor": "Elegoo"}}
+        return await owned()
+
+    driver._owned_filaments = someone_edits
+    run(driver._maybe_sync())
+    written = world.uploads["filament_custom/filament-0.4.json"]
+    assert written["Elegoo PLA"]["filament_id"] == "QFL72"
+    assert written["Elegoo PETG Translucent"]["filament_id"] == "QFL73"
+    assert "Elegoo PLA" in world.uploads["filament_custom/filament-0.4.previous.json"]
+
+
+def test_a_failed_sync_is_retried_soon(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+
+    async def broken():
+        raise OSError("database busy")
+
+    async def stop(_seconds):
+        raise asyncio.CancelledError
+
+    driver._owned_filaments = broken
+    driver._running = True
+    monkeypatch.setattr(module.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        run(driver._run())
+    sync = driver.health()["last_filament_sync"]
+    assert sync["result"] == "failed" and sync["error"] == "database busy"
+    assert driver._next_sync - module.time.monotonic() <= module.SYNC_RETRY_SECONDS
 
 
 def test_sync_with_no_list_path_does_nothing(world, monkeypatch):
