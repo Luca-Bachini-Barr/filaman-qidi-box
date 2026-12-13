@@ -133,6 +133,7 @@ class World:
         self.history = []
         self.on_shell = None
         self.late_reads = 0
+        self.m400 = 0
         self.fail_delete = set()
         self.roots_wrapped = False
         monkeypatch.setattr(module, "async_session_maker", lambda: FakeSession(self))
@@ -287,6 +288,9 @@ class World:
                     return Response("ok")
                 assert url == "http://printer:7125/printer/gcode/script"
                 script = json["script"]
+                if script == "M400":  # the driver checking Klipper takes commands
+                    world.m400 += 1
+                    return Response("ok")
                 world.scripts.append(script)
                 if script.startswith("RUN_SHELL_COMMAND"):
                     return world.run_shell(Response)
@@ -2151,3 +2155,26 @@ def test_a_poll_taken_while_klipper_restarted_doesnt_hold_up_the_cleanup(world, 
     setup = driver.health()["last_printer_setup"]
     assert setup["result"] == "done" and "restarts_waiting_for_print" not in setup
     assert world.restarted == ["klipper", "klipper", "moonraker"]
+
+
+def test_a_restart_counts_only_once_klipper_has_gone_down(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    # Klipper still reports its old start as ready, then goes down, then is back.
+    world.info_states = ["ready", "ready", "startup", "ready"]
+    assert run(driver._restart_klipper()) is True
+    assert world.info_calls == 4
+    # It waited for Klipper to take commands before asking for the restart.
+    assert world.m400 == 1
+
+
+def test_a_restart_too_quick_to_see_is_accepted_after_a_while(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    assert run(driver._restart_klipper()) is True
+    assert world.info_calls == module.RESTART_SEEN_POLLS
+
+
+def test_the_setup_command_waits_for_klipper_to_take_commands(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    # Before each restart (2) and before the command (1).
+    assert world.m400 == 3

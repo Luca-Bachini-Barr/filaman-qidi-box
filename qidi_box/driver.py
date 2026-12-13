@@ -56,6 +56,14 @@ DEFAULT_FILAMENT_LIST = "filament_custom/filament-0.4.json"
 SYNC_SECONDS = 600.0
 SYNC_RETRY_SECONDS = 60.0
 KLIPPER_READY_SECONDS = 90.0
+# For about 90 seconds after Klipper starts, the Box reads its slots one by one and
+# Klipper runs no commands. A restart asked for then waits its turn while Klipper
+# still reports the old start as ready, and a command sent after it is thrown away
+# by it. So the driver waits (this long at most) for Klipper to take commands
+# before a restart or the setup command, and after a restart takes "ready" only
+# once Klipper has been seen going down, or after RESTART_SEEN_POLLS polls.
+KLIPPER_QUEUE_SECONDS = 150.0
+RESTART_SEEN_POLLS = 8
 # The touchscreen app, which reads the list when it starts. Moonraker may restart it
 # once it is in moonraker.asvc (see the README).
 TOUCHSCREEN_SERVICE = "qidi-client"
@@ -992,6 +1000,7 @@ class Driver(BaseDriver):
         it can't load) is given up on at once; _klipper_state says which it was.
         """
         self._klipper_state = ""
+        await self._klipper_takes_commands()
         try:
             response = await self._client.post(f"{self._url}/printer/restart")
             response.raise_for_status()
@@ -1002,16 +1011,36 @@ class Driver(BaseDriver):
         # Klipper's restart makes the Box report defaults for a moment.
         self._steppers = []
         self._box_up_since = None
+        went_down = False
+        polls = 0
         deadline = time.monotonic() + KLIPPER_READY_SECONDS
         while time.monotonic() < deadline:
             await asyncio.sleep(2.0)
-            with contextlib.suppress(Exception):
+            polls += 1
+            try:
                 self._klipper_state = str((await self._get("/printer/info")).get("state") or "")
-            if self._klipper_state == "ready":
+            except Exception:
+                self._klipper_state = ""  # Moonraker can't reach Klipper: it is restarting
+            if self._klipper_state != "ready":
+                went_down = True
+            if self._klipper_state == "ready" and (went_down or polls >= RESTART_SEEN_POLLS):
                 return True
             if stop_on_error and self._klipper_state == "error":
                 return False
         return False
+
+    async def _klipper_takes_commands(self) -> None:
+        """Wait, up to KLIPPER_QUEUE_SECONDS, until Klipper runs commands again.
+
+        M400 (wait for moves to finish) does nothing on an idle printer; its answer
+        comes once the commands queued before it have run.
+        """
+        with contextlib.suppress(Exception):
+            await self._client.post(
+                self._url + "/printer/gcode/script",
+                json={"script": "M400"},
+                timeout=KLIPPER_QUEUE_SECONDS,
+            )
 
     async def _restart_touchscreen(self) -> bool:
         try:
@@ -1265,6 +1294,9 @@ class Driver(BaseDriver):
     async def _run_setup_command(self, result_file: str) -> printer_setup.Outcome | None:
         """Run the setup command, resending it if Klipper dropped it; None if it never ran."""
         for _attempt in range(SETUP_ATTEMPTS):
+            # Not sent while the Box reads its slots after the restart: it would
+            # only wait, and a request that times out says nothing.
+            await self._klipper_takes_commands()
             try:
                 response = await self._client.post(
                     self._url + "/printer/gcode/script",
