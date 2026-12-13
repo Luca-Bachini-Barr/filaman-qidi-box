@@ -80,6 +80,8 @@ class FakeSession:
         return False
 
     async def execute(self, query):
+        if self.world.fail_lookup and len(query.columns) != 2:
+            raise RuntimeError("database busy")
         if len(query.columns) == 2:
             return FakeResult(list(self.world.assignments.items()))
         return FakeResult(self.world.next_spool)
@@ -90,6 +92,7 @@ class World:
 
     def __init__(self, monkeypatch):
         self.assignments = {}
+        self.fail_lookup = False
         self.next_spool = 7
         self.spool = SimpleNamespace(id=7, filament=FILAMENT)
         self.recorded = []
@@ -536,6 +539,26 @@ def test_a_retried_charge_goes_to_the_spool_that_was_used(world):
     world.assignments = {0: 8}
     world.next_spool = 8
     world.fail_record = False
+    world.status = status(name="")
+    run(driver._poll())
+    assert world.spools_charged[-1] == 7 and len(world.recorded) == 1
+
+
+def test_a_charge_whose_spool_lookup_failed_isnt_put_on_a_later_spool(world):
+    world.assignments = {0: 7}
+    driver = world.driver()
+    world.status = status("printing", 0, "slot0")
+    run(driver._poll())
+    driver._assigned = {0: 7}
+    world.fail_lookup = True
+    world.status = status("complete", 100, "slot0")
+    run(driver._poll())
+    assert driver.health()["reports_waiting"] == 1
+    # Another spool goes into the slot before the retry.
+    world.fail_lookup = False
+    world.assignments = {0: 8}
+    world.next_spool = 8
+    driver._assigned = {0: 8}
     world.status = status(name="")
     run(driver._poll())
     assert world.spools_charged[-1] == 7 and len(world.recorded) == 1
@@ -2805,3 +2828,22 @@ def test_moonraker_waits_for_a_print_started_during_the_cleanups_klipper_restart
     setup = driver.health()["last_printer_setup"]
     assert "moonraker" not in world.restarted
     assert setup["restarts_waiting_for_print"] == ["moonraker"]
+
+
+
+def test_restarts_are_kept_when_the_printer_doesnt_answer_during_the_cleanup(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    idle_now = driver._idle_now
+    shell_ran = []
+    world.on_shell = lambda: shell_ran.append(True)
+
+    async def flaky():
+        if shell_ran:
+            raise OSError("printer didn't answer")
+        return await idle_now()
+
+    driver._idle_now = flaky
+    with contextlib.suppress(OSError):  # the sync after the setup can't ask either
+        run(driver._sync_safely())
+    assert "moonraker" not in world.restarted
+    assert {"klipper", "moonraker"} <= driver._restarts_due

@@ -826,6 +826,17 @@ class Driver(BaseDriver):
         klipper = (status.get("webhooks") or {}).get("state", "ready")
         return state not in ("printing", "paused") and klipper == "ready" and not self._tracker.in_job
 
+    async def _idle_or_busy(self) -> bool:
+        """_idle_now, with a printer that doesn't answer taken as busy.
+
+        For restarts that can wait: one put off is kept and tried again, while a
+        failed check would otherwise lose it.
+        """
+        try:
+            return await self._idle_now()
+        except Exception:
+            return False
+
     async def _owned_filaments(self) -> list[Owned]:
         """The filaments you have a spool of that isn't archived."""
         from app.models.filament import Filament
@@ -1187,7 +1198,7 @@ class Driver(BaseDriver):
         for service in ("klipper", "moonraker"):
             if service in self._restarts_due:
                 # Asked each time: a print may have started during the one before.
-                if service == "moonraker" and not await self._idle_now():
+                if service == "moonraker" and not await self._idle_or_busy():
                     return
                 restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
                 if restarted:
@@ -1436,11 +1447,11 @@ class Driver(BaseDriver):
         # Klipper unloads the setup command and loads the list the setup may have
         # changed; Moonraker reads moonraker.asvc only when it starts.
         wanted = [name for name, due in (("klipper", restart_klipper), ("moonraker", restart_moonraker)) if due]
-        if wanted and not await self._idle_now():
+        if wanted and not await self._idle_or_busy():
             self._restarts_due.update(wanted)
             return problems
         for service in wanted:
-            if service == "moonraker" and not await self._idle_now():
+            if service == "moonraker" and not await self._idle_or_busy():
                 # A print started during Klipper's restart (or its wait).
                 self._restarts_due.add(service)
                 continue
@@ -1637,7 +1648,14 @@ class Driver(BaseDriver):
         for report in reports:
             try:
                 if report.spool_id is None:
-                    spool_id = await self._slot_spool(report.slot)
+                    try:
+                        spool_id = await self._slot_spool(report.slot)
+                    except Exception:
+                        # Kept with the spool the driver knows is in the slot now,
+                        # so a retry can't charge one put in later.
+                        if report.slot in self._assigned:
+                            report = dataclasses.replace(report, spool_id=self._assigned[report.slot])
+                        raise
                     if spool_id is None:
                         self._assigned.pop(report.slot, None)
                         self._unassigned_mm += report.length_mm
