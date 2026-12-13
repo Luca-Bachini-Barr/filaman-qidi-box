@@ -3051,3 +3051,28 @@ def test_an_owed_restart_that_keeps_failing_isnt_tried_every_poll(world, monkeyp
     run(driver._sync_safely())
     assert driver.health()["restarts_owed"] == {"setup": ["klipper"]}
     assert driver._next_restart_due > module.time.monotonic()
+
+
+def test_a_failed_touchscreen_restart_is_owed_before_the_setups_results_go(world, monkeypatch, clock):
+    world.shell_result = "ok linked=present asvc=present touchscreen=failed kept=2"
+    driver = setting_up(world, monkeypatch, clock)
+    delete = driver._delete
+    seen = []
+
+    async def watch(path):
+        if path.endswith("filaman-setup.txt.asvc"):
+            seen.append((world.uploads.get(STATE) or {}).get("restarts_owed"))
+        await delete(path)
+
+    driver._delete = watch
+    run(driver._sync_safely())
+    assert seen and "touchscreen" in seen[0].get("reload", [])
+
+
+def test_a_touchscreen_restart_after_an_owed_moonraker_restart_is_crossed_off(world, monkeypatch, clock):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"], "setup": ["moonraker"]}}
+    driver = setting_up(world, monkeypatch, clock)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    run(driver._sync_safely())
+    assert world.restarted.count("qidi-client") == 1
+    assert driver.health()["restarts_owed"] is None

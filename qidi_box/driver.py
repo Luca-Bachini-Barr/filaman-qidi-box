@@ -1352,12 +1352,13 @@ class Driver(BaseDriver):
                     self._restarts_due.discard(service)
                     # The setup's restarts are done: check the link it made.
                     self._link_due = True
-                    if service == "moonraker" and not (
-                        await self._idle_or_busy() and await self._restart_touchscreen()
-                    ):
+                    if service == "moonraker":
                         # Moonraker now lets the touchscreen app be restarted, in
-                        # case a restart of it was refused meanwhile: owe it.
-                        self._reload_owed.add("touchscreen")
+                        # case a restart of it was refused meanwhile: owed until done.
+                        if await self._idle_or_busy() and await self._restart_touchscreen():
+                            self._reload_owed.discard("touchscreen")
+                        else:
+                            self._reload_owed.add("touchscreen")
                     await self._save_owed()
 
     async def set_up_printer(self) -> dict[str, Any]:
@@ -1507,6 +1508,9 @@ class Driver(BaseDriver):
                 return
             outcome = await self._run_setup_command(result_file)
         finally:
+            if outcome is not None and outcome.ok and outcome.touchscreen == "failed":
+                # Saved with the cleanup's other restarts, before the results go.
+                self._reload_owed.add("touchscreen")
             problems = await self._clean_up_setup(
                 list(files),
                 restart_klipper=loaded,
