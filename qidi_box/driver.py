@@ -1423,7 +1423,7 @@ class Driver(BaseDriver):
             if desired == self._located and not self._locations_unfinished:
                 return
             try:
-                errors = await self._move_locations(desired, self._located)
+                errors = await self._move_locations(desired)
             except asyncio.CancelledError:
                 raise
             except Exception as err:
@@ -1448,7 +1448,7 @@ class Driver(BaseDriver):
             self._locations_unfinished = False
             self._last_location_error = None
 
-    async def _move_locations(self, desired: dict[int, int], before: dict[int, int] | None) -> list[str]:
+    async def _move_locations(self, desired: dict[int, int]) -> list[str]:
         """Do one pass; returns what failed, one entry per spool."""
         store = self._locations
         placed = await store.placed_spools()
@@ -1472,10 +1472,10 @@ class Driver(BaseDriver):
             # Back to where it was, unless you've moved it since.
             exists, current = await store.spool_location(spool_id)
             if exists and current in ours:
-                await store.move(spool_id, await store.original(spool_id), f"Taken out of {printer}")
+                # Only if it's still there when moved: a move made meanwhile wins.
+                await store.move(spool_id, await store.original(spool_id), f"Taken out of {printer}",
+                                 expected=current)
             await store.forget_original(spool_id)
-
-        previous_slot = {spool: slot for slot, spool in (before or {}).items()}
 
         async def put_in(slot: int, spool_id: int) -> None:
             name = f"{printer} - {_slot_name(slot)}"
@@ -1483,13 +1483,18 @@ class Driver(BaseDriver):
             if not exists:
                 return
             if spool_id in placed and spool_id not in unfinished:
-                # Already in the Box. Moved only when it changed slot while the
-                # driver ran: after a restart, where you put it stands.
-                if before is None or previous_slot.get(spool_id) in (slot, None):
-                    return
+                # Already in the Box. A spool you moved out of the slots'
+                # locations stays where you put it; one in another slot's location
+                # follows it to this slot.
                 if current in ours:
                     location = await store.slot_location(slot, _slot_index(slot), name)
-                    await store.move(spool_id, location, f"Moved to {name}")
+                    if current != location:
+                        await store.move(spool_id, location, f"Moved to {name}", expected=current)
+                return
+            if spool_id in unfinished and current not in ours and current != await store.original(spool_id):
+                # Its move was done (only the marking failed), and you've moved it
+                # since: it stays where you put it.
+                await store.finish_placing(spool_id)
                 return
             location = await store.slot_location(slot, _slot_index(slot), name)
             if spool_id not in placed:
@@ -1504,8 +1509,8 @@ class Driver(BaseDriver):
                     original = current
                 # Saved as unfinished first, so a move that fails is retried.
                 await store.set_original(spool_id, original, finished=False)
-            await store.move(spool_id, location, f"Put in {name}")
-            await store.finish_placing(spool_id)
+            if await store.move(spool_id, location, f"Put in {name}", expected=current):
+                await store.finish_placing(spool_id)
 
         for spool_id in sorted(placed - set(desired.values())):
             await step(spool_id, lambda spool_id=spool_id: take_out(spool_id))

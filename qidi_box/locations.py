@@ -140,14 +140,17 @@ class DbLocations:
             spool = await db.get(Spool, spool_id)
             return (spool is not None, spool.location_id if spool is not None else None)
 
-    async def move(self, spool_id: int, location_id: int | None, note: str) -> bool:
-        """Move a spool, with an entry in its history; False if there's no such spool."""
+    async def move(self, spool_id: int, location_id: int | None, note: str, expected: int | None) -> bool:
+        """Move a spool, with an entry in its history, if it's still at `expected`.
+
+        False if there's no such spool, or it has been moved since it was read.
+        """
         from app.models.spool import Spool
         from app.services.spool_service import SpoolService
 
         async with async_session_maker() as db:
             spool = await db.get(Spool, spool_id)
-            if spool is None:
+            if spool is None or spool.location_id != expected:
                 return False
             if spool.location_id != location_id:
                 await SpoolService(db).move_location(
