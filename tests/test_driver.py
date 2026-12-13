@@ -564,6 +564,19 @@ def test_a_charge_whose_spool_lookup_failed_isnt_put_on_a_later_spool(world):
     assert world.spools_charged[-1] == 7 and len(world.recorded) == 1
 
 
+def test_a_failed_spool_lookup_keeps_the_spool_from_before_it(world):
+    driver = world.driver()
+    driver._assigned = {0: 7}
+
+    async def reassigned_while_looking(slot):
+        driver._assigned[slot] = 8  # changed on the spool page meanwhile
+        raise RuntimeError("database busy")
+
+    driver._slot_spool = reassigned_while_looking
+    run(driver._send_reports([module.Report(0, 100.0, "k", "a.gcode")]))
+    assert driver._retry[0].spool_id == 7
+
+
 def test_load_assignments(world):
     world.assignments = {2: 7}
     assert run(world.driver()._load_assignments()) == {2: 7}
@@ -2310,7 +2323,8 @@ def test_restarts_wait_for_a_print_that_started_during_the_setup(world, monkeypa
     world.status["print_stats"]["state"] = "complete"
     run(driver._poll())
     run(driver._sync_safely())
-    assert world.restarted == ["klipper", "klipper", "moonraker"]
+    # Moonraker now allows the touchscreen app's restart, so it follows.
+    assert world.restarted == ["klipper", "klipper", "moonraker", "qidi-client"]
     assert driver._restarts_due == set()
 
 

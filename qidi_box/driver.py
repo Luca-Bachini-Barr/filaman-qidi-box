@@ -1203,9 +1203,12 @@ class Driver(BaseDriver):
                 restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
                 if restarted:
                     self._restarts_due.discard(service)
-                    if service == "klipper":
-                        # Klipper has loaded the list the setup linked: check it.
-                        self._link_due = True
+                    # The setup's restarts are done: check the link it made.
+                    self._link_due = True
+                    if service == "moonraker" and await self._idle_or_busy():
+                        # Moonraker now lets the touchscreen app be restarted: do
+                        # so, in case a restart of it was refused meanwhile.
+                        await self._restart_touchscreen()
 
     async def set_up_printer(self) -> dict[str, Any]:
         """The printer page's "Set up printer" button: set up or repair it now.
@@ -1648,13 +1651,15 @@ class Driver(BaseDriver):
         for report in reports:
             try:
                 if report.spool_id is None:
+                    # The spool the driver knows is in the slot, taken before the
+                    # lookup: kept if the lookup fails, so a retry can't charge a
+                    # spool put in later.
+                    known = self._assigned.get(report.slot)
                     try:
                         spool_id = await self._slot_spool(report.slot)
                     except Exception:
-                        # Kept with the spool the driver knows is in the slot now,
-                        # so a retry can't charge one put in later.
-                        if report.slot in self._assigned:
-                            report = dataclasses.replace(report, spool_id=self._assigned[report.slot])
+                        if known is not None:
+                            report = dataclasses.replace(report, spool_id=known)
                         raise
                     if spool_id is None:
                         self._assigned.pop(report.slot, None)
