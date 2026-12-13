@@ -569,19 +569,13 @@ class Driver(BaseDriver):
         self._link = {"at": datetime.now(UTC).isoformat(), "state": "not linked", "detail": detail}
 
     async def _link_confirmed(self, detail: str) -> None:
-        self._list_linked = True
-        self._link = {"at": datetime.now(UTC).isoformat(), "state": "linked", "detail": detail}
-        await self._save_firmware_baseline()
-
-    async def _save_firmware_baseline(self) -> None:
-        """Once the link is confirmed on changed firmware, that firmware is the new normal.
-
-        The change stays pending (and adding filaments paused) until it is saved; a
-        failed save is retried at the next firmware check.
-        """
-        if self._list_linked and self._firmware and self._firmware.get("changed_from") is not None:
+        # On changed firmware, the new baseline is saved first: if that fails, the
+        # link stays unconfirmed (and adding filaments paused) and is tested again.
+        if self._firmware and self._firmware.get("changed_from") is not None:
             await self._write_state({"firmware": self._firmware["fingerprint"]})
             self._firmware["changed_from"] = None
+        self._list_linked = True
+        self._link = {"at": datetime.now(UTC).isoformat(), "state": "linked", "detail": detail}
 
     def _state_path(self) -> tuple[str, str]:
         folder, _, list_name = self._filament_list.rpartition("/")
@@ -633,7 +627,6 @@ class Driver(BaseDriver):
             previous = None
         self._firmware = {"fingerprint": current, "changed_from": previous}
         self._next_firmware_check = time.monotonic() + SYNC_SECONDS
-        await self._save_firmware_baseline()
 
     def _box_settled(self) -> bool:
         return self._box_up_since is not None and time.monotonic() - self._box_up_since >= SETTLE_SECONDS

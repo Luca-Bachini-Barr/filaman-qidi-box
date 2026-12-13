@@ -1699,7 +1699,8 @@ def test_the_new_baseline_is_saved_before_the_change_is_cleared(world, monkeypat
     driver = linked_world(world, monkeypatch, clock)
     run(driver._sync_safely())
     link = driver.health()["filament_list_link"]
-    assert link["state"] == "linked" and link["error"] == "HTTP 500"
+    assert link["state"] != "linked" and link["error"] == "HTTP 500"
+    assert driver._list_linked is None
     assert driver.health()["firmware"]["changed_from"] == {"mcu": "old"}
     assert driver.health()["last_filament_sync"]["result"].startswith("paused: the printer's firmware")
     world.fail_state_upload = False
