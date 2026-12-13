@@ -132,6 +132,7 @@ class World:
         self.texts = {}
         self.history = []
         self.on_shell = None
+        self.late_reads = 0
         self.fail_delete = set()
         self.roots_wrapped = False
         monkeypatch.setattr(module, "async_session_maker", lambda: FakeSession(self))
@@ -162,6 +163,8 @@ class World:
             return Response("ok")
         if self.shell == "never":
             return Response("ok")
+        if self.shell.startswith("late "):
+            self.late_reads = int(self.shell.split()[1])
         if self.shell == "error":
             self.texts["filament_custom/filaman-setup.txt"] = "error: no touchscreen filament list\n"
         else:
@@ -203,12 +206,16 @@ class World:
                     return Response({"files": []}, status_code=200 if world.macro_folder else 404)
                 if url.endswith("/server/info"):
                     return Response({"klippy_state": "ready"})
+                if url.endswith("filaman-setup.txt") and world.late_reads:
+                    world.late_reads -= 1
+                    return Response(None, status_code=404)
                 if "/server/files/config/" in url and url.split("/server/files/config/", 1)[1] in world.texts:
                     return Response(None, text=world.texts[url.split("/server/files/config/", 1)[1]])
                 if "/server/files/config/" in url and isinstance(
                         world.uploads.get(url.split("/server/files/config/", 1)[1]), str):
                     return Response(None, text=world.uploads[url.split("/server/files/config/", 1)[1]])
-                if url.endswith(("filaman-setup.txt", "filaman-setup.txt.asvc", "filaman-setup.sh",
+                if url.endswith(("filaman-setup.txt", "filaman-setup.txt.asvc", "filaman-setup.txt.linked",
+                                 "filaman-setup.sh",
                                  "zz_filaman_setup.cfg")):
                     return Response(None, status_code=404)
                 if url.endswith("/printer/info"):
@@ -1787,7 +1794,8 @@ def test_the_new_baseline_is_saved_before_the_change_is_cleared(world, monkeypat
 # ---------------------------------------------------------------------- #
 
 SETUP_FILES = ["klipper-macros-qd/zz_filaman_setup.cfg", "filament_custom/filaman-setup.sh",
-               "filament_custom/filaman-setup.txt"]
+               "filament_custom/filaman-setup.txt", "filament_custom/filaman-setup.txt.asvc",
+               "filament_custom/filaman-setup.txt.linked"]
 
 
 def setting_up(world, monkeypatch, clock, auto_setup=True, added=False):
@@ -1881,6 +1889,14 @@ def test_new_firmware_that_cant_be_probed_is_checked_by_the_setup(world, monkeyp
     # The new firmware is the baseline now, and the sync isn't paused.
     assert world.uploads["filament_custom/filaman-qidi-box.json"]["firmware"]["mcu"] == "02.01.01.09"
     assert driver.health()["firmware"]["changed_from"] is None
+
+
+def test_a_late_setup_command_is_waited_for_not_resent(world, monkeypatch, clock):
+    world.shell = "late 30"  # its answer shows up a minute after the request returned
+    driver = setting_up(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    assert len(shell_runs(world)) == 1
+    assert driver.health()["last_printer_setup"]["result"] == "done"
 
 
 def test_a_lost_setup_command_is_resent(world, monkeypatch, clock):

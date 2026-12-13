@@ -67,10 +67,12 @@ def test_script_links_the_list_and_is_idempotent(printer):
     assert json.loads(printer["copy"].read_text()) == {"QIDI PLA": {"filament_id": "QFA00"}}
     assert printer["copy"].with_name("filament-0.4.stock.json").exists()
 
-    # Run again before the driver cleaned up (its first answer was lost): Moonraker
-    # still has to be restarted.
-    assert parse_result(printer["run"]()).asvc == "added"
+    # Run again before the driver cleaned up (Klipper ran it twice): it still says
+    # what the first run did, so Moonraker is restarted and the link counts as new.
+    rerun = parse_result(printer["run"]())
+    assert rerun.asvc == "added" and rerun.linked == "added"
     printer["out"].with_name("out.txt.asvc").unlink()
+    printer["out"].with_name("out.txt.linked").unlink()
     again = parse_result(printer["run"]())
     assert again.ok and again.linked == "present" and again.asvc == "present"
     assert again.touchscreen == "unchanged"
@@ -122,6 +124,7 @@ def test_script_rebuilds_a_linked_copy_that_is_missing_or_broken(printer, damage
     write(printer["live"], {"QIDI PLA": {"filament_id": "QFA00"}})
     printer["run"]()
     printer["out"].with_name("out.txt.asvc").unlink()
+    printer["out"].with_name("out.txt.linked").unlink()
     if damage == "missing":
         printer["copy"].unlink()
     else:

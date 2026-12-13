@@ -25,6 +25,9 @@ MACRO_NAME = "filaman_setup"
 SCRIPT_FILE = "filaman-setup.sh"
 RESULT_FILE = "filaman-setup.txt"
 COMMAND_SECONDS = 60
+# Right after a Klipper restart, the command can wait over a minute behind the
+# Box's own start-up work: its result is waited for this long before resending.
+RESULT_WAIT_SECONDS = 180
 
 _SAFE_PATH = re.compile(r"^/[A-Za-z0-9_./-]+$")
 
@@ -50,6 +53,7 @@ if [ -L "$LIVE" ] && [ "$(readlink -f "$LIVE")" = "$(readlink -f "$COPY")" ]; th
     [ ! -e "$COPY" ] || cp -p "$COPY" "${COPY%.*}.before-setup.json"
     cp "$STOCK" "$COPY.tmp" && mv -f "$COPY.tmp" "$COPY" || fail "couldn't rebuild the list copy"
     linked=restored
+    echo restored > "$OUT.linked"
   fi
 elif [ -L "$LIVE" ]; then
   fail "the touchscreen's filament list links to $(readlink "$LIVE"), not to the copy"
@@ -91,15 +95,19 @@ PY
   [ ! -L "$LIVE" ] || fail "the touchscreen's filament list became a link while the setup ran"
   ln -sfn "$(readlink -f "$COPY")" "$LIVE" || fail "couldn't link the touchscreen's filament list"
   linked=added
+  echo added > "$OUT.linked"
 fi
 asvc=present
 if ! grep -qx "qidi-client" "$ASVC" 2>/dev/null; then
   { if [ -s "$ASVC" ] && [ -n "$(tail -c1 "$ASVC")" ]; then echo; fi; echo qidi-client; } >> "$ASVC" \
     || fail "couldn't add qidi-client to $ASVC"
-  # Kept until the driver deletes it, so a rerun still says Moonraker must restart.
+  # Kept until the driver deletes it, so a rerun still says Moonraker must restart
+  # (and $OUT.linked what the link step did).
   touch "$OUT.asvc"
 fi
 [ ! -e "$OUT.asvc" ] || asvc=added
+# What an earlier run made, if Klipper ran the command twice.
+if [ "$linked" = present ] && [ -s "$OUT.linked" ]; then linked=$(cat "$OUT.linked"); fi
 touchscreen=unchanged
 if [ "$linked" != present ]; then
   if systemctl restart qidi-client.service 2>/dev/null; then touchscreen=restarted; else touchscreen=failed; fi

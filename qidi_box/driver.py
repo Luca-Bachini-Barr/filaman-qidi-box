@@ -1190,6 +1190,7 @@ class Driver(BaseDriver):
             script: printer_setup.written_by_setup,
             result_file: lambda text: printer_setup.parse_result(text) is not None,
             f"{result_file}.asvc": lambda text: not text.strip(),
+            f"{result_file}.linked": lambda text: text.strip() in ("", "added", "restored"),
         }
         blocking = await self._in_the_way(files)
         if blocking:
@@ -1274,12 +1275,15 @@ class Driver(BaseDriver):
                     return printer_setup.Outcome(ok=False, error="Klipper doesn't know RUN_SHELL_COMMAND")
             except httpx.HTTPError:
                 pass  # e.g. timed out waiting: the result file says whether it ran
-            text = await self._read_text(result_file)
-            if text is not None:
-                return printer_setup.parse_result(text) or printer_setup.Outcome(
-                    ok=False, error="the setup command's answer couldn't be read"
-                )
-            await asyncio.sleep(2.0)
+            # The command may still be queued behind Klipper's start-up work, or
+            # running: wait for its answer before sending it again.
+            for _check in range(int(printer_setup.RESULT_WAIT_SECONDS // 2)):
+                text = await self._read_text(result_file)
+                if text is not None:
+                    return printer_setup.parse_result(text) or printer_setup.Outcome(
+                        ok=False, error="the setup command's answer couldn't be read"
+                    )
+                await asyncio.sleep(2.0)
         return None
 
     async def _clean_up_setup(self, files: list[str], restart_klipper: bool, restart_moonraker: bool) -> list[str]:
