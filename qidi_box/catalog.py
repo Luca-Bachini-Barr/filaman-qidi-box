@@ -5,6 +5,11 @@ FILAMENT='<name>'` against its material database, the same list its touchscreen
 offers: /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json on a Q2.
 This is a copy of that list as {vendor: [(name, type)]}. A name the printer doesn't
 know could leave the slot without a filament, so only names from here are sent.
+
+The stock list can be extended on the printer (see the README). The driver then
+reads the printer's own list through Moonraker (`parse_printer_list`) and matches
+against that; this copy is used when it can't. It holds only QIDI's stock list, so
+a printer that hasn't been extended is never sent a filament it doesn't have.
 """
 
 from __future__ import annotations
@@ -65,6 +70,38 @@ PRINTER_FILAMENTS: dict[str, list[tuple[str, str]]] = {
     "Polymaker": [("ABS", "ABS"), ("PLA", "PLA"), ("PLA-HT", "PLA")],
 }
 
+Catalog = dict[str, list[tuple[str, str]]]
+
+
+def _sendable(text: str) -> bool:
+    """Not blank, and safe to put between single quotes in a G-code line."""
+    return bool(text.strip()) and not any(c in text for c in "'\"\r\n")
+
+
+def parse_printer_list(data: object) -> Catalog | None:
+    """The printer's filament-0.4.json as {vendor: [(name, type)]}, or None.
+
+    Entries are keyed "<vendor> <name>" and carry filament_vendor and type. The
+    name sent as FILAMENT= is the key without the vendor. Entries with an empty
+    vendor, name or type, or a quote or line break in any of them, are skipped:
+    the vendor and name are sent quoted in G-code.
+    """
+    if not isinstance(data, dict):
+        return None
+    catalog: Catalog = {}
+    for key, entry in data.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        vendor = entry.get("filament_vendor")
+        kind = entry.get("type")
+        if not isinstance(vendor, str) or not isinstance(kind, str):
+            continue
+        name = key[len(vendor) + 1 :] if key.startswith(vendor + " ") else key
+        if not all(_sendable(value) for value in (vendor, name, kind)):
+            continue
+        catalog.setdefault(vendor, []).append((name, kind))
+    return catalog or None
+
 # Each vendor's everyday filament, picked when nothing in the spool's name says more.
 _DEFAULT_WORDS = {"basic"}
 
@@ -79,11 +116,11 @@ def _words(text: str) -> set[str]:
     return words | {"+"} if "+" in text else words
 
 
-def _vendor_for(manufacturer: str) -> str:
+def _vendor_for(manufacturer: str, catalog: Catalog) -> str:
     """The printer's vendor for a FilaMan manufacturer, or Generic."""
     key = _key(manufacturer)
     if key:
-        for vendor in PRINTER_FILAMENTS:
+        for vendor in catalog:
             if vendor != "Generic" and key.startswith(_key(vendor)):
                 return vendor
     return "Generic"
@@ -106,17 +143,21 @@ def _best(entries: list[tuple[str, str]], material: str, designation: str) -> st
     return choice
 
 
-def match(manufacturer: str, designation: str, material: str) -> tuple[str, str] | None:
+def match(
+    manufacturer: str, designation: str, material: str, catalog: Catalog | None = None
+) -> tuple[str, str] | None:
     """Pick the printer's vendor and filament name for a spool, or None.
 
     The spool's own vendor is used when the printer knows it and lists the
     material; otherwise a Generic filament of the same material; otherwise any
-    vendor's filament of that material, QIDI first.
+    vendor's filament of that material, QIDI first. `catalog` is the printer's
+    own list when the driver could read it, else the copy above.
     """
+    catalog = catalog or PRINTER_FILAMENTS
     material = material or ""
-    vendor = _vendor_for(manufacturer or "")
-    for candidate in dict.fromkeys([vendor, "Generic", *PRINTER_FILAMENTS]):
-        name = _best(PRINTER_FILAMENTS[candidate], material, designation or "")
+    vendor = _vendor_for(manufacturer or "", catalog)
+    for candidate in dict.fromkeys([vendor, "Generic", "QIDI", *catalog]):
+        name = _best(catalog.get(candidate, []), material, designation or "")
         if name:
             return candidate, name
     return None

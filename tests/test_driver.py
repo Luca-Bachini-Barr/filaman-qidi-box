@@ -100,6 +100,10 @@ class World:
         self.requests = []
         self.scripts = []
         self.fail_post = False
+        # The printer's filament list copy: None = not there (404), an exception = unreadable.
+        self.filament_list = None
+        # Called while the list is being fetched, to change things meanwhile.
+        self.during_list_fetch = None
         monkeypatch.setattr(module, "async_session_maker", lambda: FakeSession(self))
         world = self
 
@@ -123,14 +127,17 @@ class World:
         world = self
 
         class Response:
-            def __init__(self, result):
+            def __init__(self, result, status_code=200, raw=None):
                 self.result = result
+                self.status_code = status_code
+                self.raw = raw
 
             def raise_for_status(self):
-                pass
+                if self.status_code >= 400:
+                    raise OSError(f"HTTP {self.status_code}")
 
             def json(self):
-                return {"result": self.result}
+                return self.raw if self.raw is not None else {"result": self.result}
 
         class Client:
             async def get(self, url):
@@ -139,6 +146,14 @@ class World:
                     raise OSError("printer off")
                 if url.endswith("objects/list"):
                     return Response({"objects": world.objects})
+                if "/server/files/config/" in url:
+                    if world.during_list_fetch:
+                        world.during_list_fetch()
+                    if isinstance(world.filament_list, Exception):
+                        raise world.filament_list
+                    if world.filament_list is None:
+                        return Response(None, status_code=404)
+                    return Response(None, raw=world.filament_list)
                 return Response({"status": copy.deepcopy(world.status)})
 
             async def post(self, url, json):
@@ -858,9 +873,76 @@ def test_assigning_a_spool_sets_the_slot_on_the_printer(world):
         "UPDATE_FILAMENT_INFORMATION SLOT=1 COLOR='68724D' VENDOR='Bambu' FILAMENT='PLA'"
     ]
     assert driver.health()["last_printer_update"] == {
-        "slot": "0-1", "spool_id": 7, "vendor": "Bambu", "filament": "PLA",
-        "color": "68724D", "ok": True,
+        "slot": "0-1", "spool_id": 7, "catalog": "built-in", "vendor": "Bambu",
+        "filament": "PLA", "color": "68724D", "ok": True,
     }
+
+
+def _printer_entry(vendor, kind):
+    return {"type": kind, "filament_vendor": vendor, "filament_id": "QFX00"}
+
+
+def test_the_printers_own_filament_list_is_used_when_it_has_one(world):
+    world.filament_list = {
+        "Generic PLA": _printer_entry("Generic", "PLA"),
+        "Bambu Lab PLA Matte Dark": _printer_entry("Bambu Lab", "PLA"),
+    }
+    driver = world.driver()
+    run(driver._poll())
+    run(driver.send_filament_to_tray(0, 1, {"color": "68724D"}, spool_id=7))
+    assert world.requests[-1] == "http://printer:7125/server/files/config/filament_custom/filament-0.4.json"
+    assert world.scripts == [
+        "UPDATE_FILAMENT_INFORMATION SLOT=1 COLOR='68724D' VENDOR='Bambu Lab' FILAMENT='PLA Matte Dark'"
+    ]
+    health = driver.health()
+    assert health["last_printer_update"]["catalog"] == "printer"
+    assert health["filament_list_source"] == "printer"
+
+
+def test_an_unreadable_printer_list_falls_back_to_the_built_in_one(world):
+    world.filament_list = OSError("timed out")
+    driver = world.driver()
+    run(driver._poll())
+    run(driver.send_filament_to_tray(0, 1, {"color": "68724D"}, spool_id=7))
+    assert world.scripts[-1].endswith("VENDOR='Bambu' FILAMENT='PLA'")
+    assert driver.health()["last_printer_update"]["catalog"] == "built-in"
+
+
+def test_the_filament_list_path_can_be_set_or_turned_off(world):
+    driver = world.driver(printer_filament_list="/my/list.json")
+    run(driver._poll())
+    run(driver.send_filament_to_tray(0, 1, {"color": "68724D"}, spool_id=7))
+    assert world.requests[-1] == "http://printer:7125/server/files/config/my/list.json"
+    world.requests.clear()
+    for blank in ("", " "):
+        driver = world.driver(printer_filament_list=blank)
+        run(driver._poll())
+        world.requests.clear()
+        run(driver.send_filament_to_tray(0, 1, {"color": "68724D"}, spool_id=7))
+        assert not any("/server/files/" in url for url in world.requests)
+        assert driver.health()["filament_list_source"] == "built-in"
+
+
+def test_no_printer_update_if_a_print_starts_while_matching(world):
+    driver = world.driver()
+    run(driver._poll())
+
+    def start_print():
+        driver._tracker._in_job = True
+
+    world.during_list_fetch = start_print
+    run(driver.send_filament_to_tray(0, 1, {"color": "68724D"}, spool_id=7))
+    assert world.scripts == []
+    assert driver.health()["last_printer_update"]["skipped"] == "printing"
+
+
+def test_no_printer_update_if_the_slot_is_reassigned_while_matching(world):
+    driver = world.driver()
+    run(driver._poll())
+    world.during_list_fetch = lambda: driver._assigned.__setitem__(1, 8)
+    run(driver.send_filament_to_tray(0, 1, {"color": "68724D"}, spool_id=7))
+    assert world.scripts == []
+    assert driver.health()["last_printer_update"]["skipped"] == "slot reassigned"
 
 
 def test_slot_on_a_second_box_uses_its_global_number(world):
