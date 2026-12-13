@@ -3,7 +3,7 @@
   "name": "QIDI Box",
   "driver_key": "qidi_box",
   "plugin_type": "driver",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Tracks filament per QIDI Box slot on Moonraker printers such as the Q2. Charges each spool for what its slot used, sets a slot's colour and filament on the printer when you assign a spool, and can add the filaments you have spools of to the printer's filament list, setting the printer up for that itself if you let it.",
   "author": "Luca-Bachini-Barr",
   "homepage": "https://github.com/Luca-Bachini-Barr/filaman-qidi-box",
