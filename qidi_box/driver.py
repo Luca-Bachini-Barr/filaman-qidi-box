@@ -57,6 +57,11 @@ KLIPPER_READY_SECONDS = 90.0
 # The touchscreen app, which reads the list when it starts. Moonraker may restart it
 # once it is in moonraker.asvc (see the README).
 TOUCHSCREEN_SERVICE = "qidi-client"
+SYNC_ACTION = {
+    "action": "sync_filaments_now",
+    "label": "Sync filaments now",
+    "label_de": "Filamente jetzt abgleichen",
+}
 
 
 def _slot_name(slot: int) -> str:
@@ -139,6 +144,8 @@ class Driver(BaseDriver):
         self._last_sync: dict[str, Any] | None = None
         # A written list Klipper hasn't loaded yet.
         self._reload_pending = False
+        # The timed check and the printer page's button never run at once.
+        self._sync_lock = asyncio.Lock()
 
     def validate_config(self) -> None:
         if not self._url.startswith(("http://", "https://")):
@@ -181,15 +188,8 @@ class Driver(BaseDriver):
                 self._steppers = []
                 self._box_up_since = None
             if self._connected:
-                try:
-                    await self._maybe_sync()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as err:  # a failed sync is reported, polling goes on
-                    message = str(err) or type(err).__name__
-                    logger.warning("QIDI Box printer %s: filament sync: %s", self.printer_id, message)
-                    self._last_sync = {"at": datetime.now(UTC).isoformat(), "result": "failed", "error": message}
-                    self._next_sync = time.monotonic() + SYNC_RETRY_SECONDS
+                with contextlib.suppress(Exception):  # reported in _sync_safely
+                    await self._sync_safely()
             printing = self._tracker.in_job
             await asyncio.sleep(PRINT_POLL_SECONDS if printing else IDLE_POLL_SECONDS)
 
@@ -576,7 +576,41 @@ class Driver(BaseDriver):
         data = response.json()
         return data if isinstance(data, dict) and data else {}
 
-    async def _maybe_sync(self) -> None:
+    async def _sync_safely(self, force: bool = False) -> None:
+        """Run a due (or forced) sync, one at a time; a failure is recorded, retried soon, raised."""
+        async with self._sync_lock:
+            try:
+                await self._maybe_sync(force)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                message = str(err) or type(err).__name__
+                logger.warning("QIDI Box printer %s: filament sync: %s", self.printer_id, message)
+                self._last_sync = {"at": datetime.now(UTC).isoformat(), "result": "failed", "error": message}
+                self._next_sync = time.monotonic() + SYNC_RETRY_SECONDS
+                raise
+
+    async def sync_filaments_now(self) -> dict[str, Any]:
+        """The printer page's "Sync filaments now" button: check straight away.
+
+        FilaMan shows nothing on success. Anything that stops the check (sync off,
+        printer offline or busy, a failed request or restart) is raised, and FilaMan
+        shows the message.
+        """
+        if not self._sync or not self._filament_list:
+            raise RuntimeError("Turn on 'Add my filaments to the printer' in the printer's settings first")
+        if not self._connected:
+            raise RuntimeError("The printer isn't connected")
+        if not self._idle():
+            raise RuntimeError("The printer is busy; try again when it's idle")
+        await self._sync_safely(force=True)
+        record = self._last_sync or {}
+        result = str(record.get("result") or "")
+        if result in ("added", "up to date", "reloading"):
+            return record
+        raise RuntimeError(f"Filament sync: {result or 'not run'}")
+
+    async def _maybe_sync(self, force: bool = False) -> None:
         """Add your filaments the printer's list lacks, then have the printer load it.
 
         Runs when the driver starts and every SYNC_SECONDS after, only with no print
@@ -585,7 +619,9 @@ class Driver(BaseDriver):
         touchscreen app and then Klipper are restarted to load it. A reload that
         couldn't be done is retried at the next check, even with nothing new to add.
         """
-        if not self._sync or not self._filament_list or time.monotonic() < self._next_sync:
+        if not self._sync or not self._filament_list:
+            return
+        if not force and time.monotonic() < self._next_sync:
             return
         # Retry soon unless the check gets through.
         self._next_sync = time.monotonic() + SYNC_RETRY_SECONDS
@@ -787,6 +823,8 @@ class Driver(BaseDriver):
             "sync_filaments": self._sync,
             "last_filament_sync": self._last_sync,
             "filament_reload_pending": self._reload_pending,
+            # Buttons FilaMan shows on the printer page while the driver runs.
+            "sync_actions": [SYNC_ACTION] if self._sync and self._filament_list else [],
         }
 
     async def get_display_state(self) -> dict[str, Any] | None:
