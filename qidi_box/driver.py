@@ -576,11 +576,14 @@ class Driver(BaseDriver):
         data = response.json()
         return data if isinstance(data, dict) and data else {}
 
-    async def _sync_safely(self, force: bool = False) -> None:
-        """Run a due (or forced) sync, one at a time; a failure is recorded, retried soon, raised."""
+    async def _sync_safely(self, force: bool = False) -> dict[str, Any] | None:
+        """Run a due (or forced) sync, one at a time; a failure is recorded, retried soon, raised.
+
+        Returns this check's record, or None if it didn't run (not due, or not idle).
+        """
         async with self._sync_lock:
             try:
-                await self._maybe_sync(force)
+                return await self._maybe_sync(force)
             except asyncio.CancelledError:
                 raise
             except Exception as err:
@@ -603,14 +606,20 @@ class Driver(BaseDriver):
             raise RuntimeError("The printer isn't connected")
         if not self._idle():
             raise RuntimeError("The printer is busy; try again when it's idle")
-        await self._sync_safely(force=True)
-        record = self._last_sync or {}
+        record = await self._sync_safely(force=True)
+        if record is None:
+            raise RuntimeError("The printer is busy; try again when it's idle")
         result = str(record.get("result") or "")
-        if result in ("added", "up to date", "reloading"):
-            return record
-        raise RuntimeError(f"Filament sync: {result or 'not run'}")
+        if result not in ("added", "up to date", "reloading"):
+            raise RuntimeError(f"Filament sync: {result}")
+        if record.get("touchscreen_restarted") is False:
+            raise RuntimeError(
+                "The printer has the new filaments, but the touchscreen couldn't be restarted: "
+                "it shows them after the printer is next switched on"
+            )
+        return record
 
-    async def _maybe_sync(self, force: bool = False) -> None:
+    async def _maybe_sync(self, force: bool = False) -> dict[str, Any] | None:
         """Add your filaments the printer's list lacks, then have the printer load it.
 
         Runs when the driver starts and every SYNC_SECONDS after, only with no print
@@ -620,30 +629,32 @@ class Driver(BaseDriver):
         couldn't be done is retried at the next check, even with nothing new to add.
         """
         if not self._sync or not self._filament_list:
-            return
+            return None
         if not force and time.monotonic() < self._next_sync:
-            return
+            return None
         # Retry soon unless the check gets through.
         self._next_sync = time.monotonic() + SYNC_RETRY_SECONDS
         if not self._idle():
-            return
+            return None
         record: dict[str, Any] = {"at": datetime.now(UTC).isoformat()}
         self._last_sync = record
         current = await self._read_list()
         if current is None:
             record["result"] = "no filament list copy on the printer"
             self._next_sync = time.monotonic() + SYNC_SECONDS
-            return
+            return record
         if not current:
             record["result"] = "filament list copy is not a filament list"
             self._next_sync = time.monotonic() + SYNC_SECONDS
-            return
+            return record
         owned = await self._owned_filaments()
         result = plan(current, owned)
+        # Asked of the printer now, before writing or restarting anything, and before
+        # a check (or the button) reports the list as up to date.
+        if not await self._idle_now():
+            record["result"] = "printer busy, will retry"
+            return record
         if result.added:
-            if not await self._idle_now():
-                record["result"] = "printer busy, will retry"
-                return
             # Plan again on the list as it is now, so an edit made meanwhile is kept.
             latest = await self._read_list()
             if latest and latest != current:
@@ -665,7 +676,7 @@ class Driver(BaseDriver):
         if not self._reload_pending:
             record["result"] = "up to date"
             self._next_sync = time.monotonic() + SYNC_SECONDS
-            return
+            return record
         record["result"] = "added" if result.added else "reloading"
         # The touchscreen first: if FilaMan stops while Klipper restarts, the
         # touchscreen has still loaded the new list. It copes with Klipper restarting.
@@ -673,13 +684,14 @@ class Driver(BaseDriver):
         if not await self._idle_now():
             record["result"] = "written, Klipper restart waits for the print"
             record["klipper_restarted"] = False
-            return
+            return record
         record["klipper_restarted"] = await self._restart_klipper()
         if not record["klipper_restarted"]:
             record["result"] = "written, Klipper restart failed, will retry"
-            return
+            return record
         self._reload_pending = False
         self._next_sync = time.monotonic() + SYNC_SECONDS
+        return record
 
     async def _upload(self, folder: str, name: str, data: dict[str, Any]) -> None:
         body = json.dumps(data, indent=4, ensure_ascii=False).encode()

@@ -1264,7 +1264,9 @@ def test_sync_with_no_list_path_does_nothing(world, monkeypatch):
 
 def test_the_button_shows_only_with_sync_on(world, monkeypatch):
     driver = syncing(world, monkeypatch, [])
-    assert driver.health()["sync_actions"] == [module.SYNC_ACTION]
+    [button] = driver.health()["sync_actions"]
+    assert button["action"] == "sync_filaments_now" and button["label"] == "Sync filaments now"
+    assert callable(getattr(driver, button["action"]))
     assert world.driver().health()["sync_actions"] == []
     assert world.driver(sync_filaments=True, printer_filament_list="").health()["sync_actions"] == []
 
@@ -1289,6 +1291,10 @@ def test_the_button_syncs_straight_away(world, monkeypatch):
         (lambda d, w: setattr(d._tracker, "_in_job", True), "busy"),
         (lambda d, w: setattr(w, "filament_list", None), "no filament list copy"),
         (lambda d, w: setattr(w, "fail_klipper_restart", True), "Klipper restart failed"),
+        (lambda d, w: setattr(w, "fail_touchscreen", True), "touchscreen couldn't be restarted"),
+        # Started after the last poll: only the fresh check sees it.
+        (lambda d, w: setattr(w, "status", status(state="printing", used=1.0, loaded="slot0")),
+         "busy"),
     ],
 )
 def test_the_button_reports_what_stopped_it(world, monkeypatch, setup, message):
@@ -1339,3 +1345,37 @@ def test_the_button_waits_for_a_running_check(world, monkeypatch):
 
     run(both())
     assert order == ["start", "end", "start", "end"]
+
+
+def test_the_button_is_busy_with_nothing_to_add_when_a_print_just_started(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    run(driver._poll())
+    world.status = status(state="printing", used=1.0, loaded="slot0")
+    with pytest.raises(RuntimeError, match="busy"):
+        run(driver.sync_filaments_now())
+
+
+def test_a_pending_reload_waits_for_a_print_that_just_started(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    driver._reload_pending = True
+    run(driver._poll())
+    world.status = status(state="printing", used=1.0, loaded="slot0")
+    driver._next_sync = 0.0
+    run(driver._sync_safely())
+    assert world.restarted == [] and world.service_posts == []
+    assert driver.health()["filament_reload_pending"] is True
+
+
+def test_the_button_never_reports_an_earlier_result(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    run(driver._poll())
+    assert run(driver.sync_filaments_now())["result"] == "up to date"
+    # Idle when clicked, busy by the time the button's own check runs (as after
+    # waiting for a timed check): the earlier "up to date" must not be reported.
+    answers = iter([True, False])
+    driver._idle = lambda: next(answers)
+    with pytest.raises(RuntimeError, match="busy"):
+        run(driver.sync_filaments_now())
