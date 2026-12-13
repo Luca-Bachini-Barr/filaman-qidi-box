@@ -763,9 +763,11 @@ class Driver(BaseDriver):
         """No print running and Klipper ready, asked of the printer now.
 
         Checked just before anything is written or restarted: the last poll may be
-        seconds old, and the database lookup takes a moment too.
+        seconds old, and the database lookup takes a moment too. Only a job being
+        charged counts from what the driver remembers; the rest is the printer's
+        answer now (a poll taken while Klipper restarted must not count).
         """
-        if not self._idle():
+        if self._tracker.in_job:
             return False
         status = (await self._get("/printer/objects/query?print_stats=state&webhooks=state"))["status"]
         state = str((status.get("print_stats") or {}).get("state") or "")

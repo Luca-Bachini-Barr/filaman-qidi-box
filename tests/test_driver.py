@@ -2095,3 +2095,17 @@ def test_a_missing_copy_is_set_up_again_even_when_linked(world, monkeypatch, clo
     run(driver._poll())
     run(driver._sync_safely())
     assert driver.health()["last_printer_setup"]["reason"] == "no filament list copy on the printer"
+
+
+def test_a_poll_taken_while_klipper_restarted_doesnt_hold_up_the_cleanup(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+
+    def stale_poll():
+        # The driver last polled while the setup's Klipper restart was under way.
+        driver._status = {**driver._status, "webhooks": {"state": "startup"}}
+
+    world.on_shell = stale_poll
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "done" and "restarts_waiting_for_print" not in setup
+    assert world.restarted == ["klipper", "klipper", "moonraker"]
