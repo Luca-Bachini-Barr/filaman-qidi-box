@@ -246,7 +246,8 @@ class World:
                     return Response(None, status_code=500)
                 world.deleted.append(path)
                 found = world.uploads.pop(path, None) is not None or world.texts.pop(path, None) is not None
-                return Response("ok", status_code=200 if found else 404)
+                # As Moonraker does: 400, not 404, for a file that isn't there.
+                return Response("ok", status_code=200 if found else 400)
 
             async def post(self, url, json=None, files=None, data=None, timeout=None):
                 if world.fail_post:

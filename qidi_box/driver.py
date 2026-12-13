@@ -1305,9 +1305,16 @@ class Driver(BaseDriver):
         return False
 
     async def _delete(self, path: str) -> None:
-        response = await self._client.delete(f"{self._url}/server/files/config/{quote(path)}")
-        if response.status_code != 404:
-            response.raise_for_status()
+        """Delete a config file; one that isn't there counts as deleted."""
+        url = f"{self._url}/server/files/config/{quote(path)}"
+        response = await self._client.delete(url)
+        if response.status_code == 404:
+            return
+        if response.status_code == 400:
+            # Moonraker answers 400 for a file that doesn't exist: make sure that's why.
+            if (await self._client.get(url)).status_code == 404:
+                return
+        response.raise_for_status()
 
     async def _read_text(self, path: str) -> str | None:
         """A config file's text; None if it doesn't exist or can't be read."""
