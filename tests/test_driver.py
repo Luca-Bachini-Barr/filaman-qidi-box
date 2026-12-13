@@ -1934,6 +1934,32 @@ def test_the_button_runs_the_setup_straight_away_and_raises_failures(world, monk
     assert record["result"] == "done" and record["reason"] == "asked for"
 
 
+def test_a_long_setup_carries_on_after_the_button_returns(world, monkeypatch, clock):
+    # The clock fixture stops asyncio's timers too: the button doesn't wait at all.
+    monkeypatch.setattr(module, "BUTTON_WAIT_SECONDS", 0)
+    driver = setting_up(world, monkeypatch, clock)
+    real_upload = driver._upload
+
+    async def press():
+        release = asyncio.Event()
+
+        async def slow_upload(folder, name, data):
+            await release.wait()
+            await real_upload(folder, name, data)
+
+        driver._upload = slow_upload
+        answer = await driver.set_up_printer()
+        # A second click while it runs is refused.
+        with pytest.raises(RuntimeError, match="already being set up"):
+            await driver.set_up_printer()
+        release.set()
+        return answer, await driver._setup_task
+
+    answer, record = run(press())
+    assert answer == {"result": "running", "detail": "see last_printer_setup"}
+    assert record["result"] == "done" and driver.health()["last_printer_setup"] is record
+
+
 def test_klipper_that_cant_load_the_command_is_restored(world, monkeypatch, clock):
     world.klipper_with_macro = "error"
     driver = setting_up(world, monkeypatch, clock)

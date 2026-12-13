@@ -81,6 +81,8 @@ SETUP_RETRY_SECONDS = 6 * 3600.0
 # How long Moonraker may take to come back after a restart.
 MOONRAKER_READY_SECONDS = 60.0
 REFUSED_REASON = "the printer refused an added filament"
+# How long the "Set up printer" button waits before leaving the setup to run on.
+BUTTON_WAIT_SECONDS = 8.0
 # Resends of the setup command: the first gcode after a Klipper restart can be lost.
 SETUP_ATTEMPTS = 3
 
@@ -197,6 +199,7 @@ class Driver(BaseDriver):
         # A setup that failed part-way, and restarts it left for after a print.
         self._setup_incomplete = False
         self._restarts_due: set[str] = set()
+        self._setup_task: asyncio.Task | None = None
 
     def validate_config(self) -> None:
         if not self._url.startswith(("http://", "https://")):
@@ -211,6 +214,10 @@ class Driver(BaseDriver):
 
     async def stop(self) -> None:
         self._running = False
+        if self._setup_task and not self._setup_task.done():
+            self._setup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._setup_task
         if self._task:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1071,8 +1078,12 @@ class Driver(BaseDriver):
     async def set_up_printer(self) -> dict[str, Any]:
         """The printer page's "Set up printer" button: set up or repair it now.
 
-        FilaMan shows nothing on success; anything that stops the setup is raised,
-        and FilaMan shows the message.
+        FilaMan shows nothing on success, and the message of anything raised. A
+        setup takes a couple of minutes, but FilaMan gives up on a button after 10
+        seconds when another of its workers took the click. So the setup runs as a
+        task of its own: what stops it within BUTTON_WAIT_SECONDS (setting off,
+        printer busy or unsupported) is raised as before; a longer one carries on,
+        and its result is in last_printer_setup.
         """
         if not self._auto_setup or not self._filament_list:
             raise RuntimeError("Turn on 'Set up and repair the printer automatically' in the printer's settings first")
@@ -1080,11 +1091,20 @@ class Driver(BaseDriver):
             raise RuntimeError("The printer isn't connected")
         if not self._idle():
             raise RuntimeError("The printer is busy; try again when it's idle")
-        async with self._sync_lock:
-            record = await self._set_up("asked for")
+        if self._setup_task and not self._setup_task.done():
+            raise RuntimeError("The printer is already being set up")
+        self._setup_task = asyncio.create_task(self._button_setup())
+        done, _ = await asyncio.wait({self._setup_task}, timeout=BUTTON_WAIT_SECONDS)
+        if not done:
+            return {"result": "running", "detail": "see last_printer_setup"}
+        record = self._setup_task.result()
         if record.get("result") != "done":
             raise RuntimeError(f"Printer setup: {record.get('error') or record.get('result')}")
         return record
+
+    async def _button_setup(self) -> dict[str, Any]:
+        async with self._sync_lock:
+            return await self._set_up("asked for")
 
     async def _set_up(self, reason: str) -> dict[str, Any]:
         """Run the setup once; the record says how it went, and is kept for health.
