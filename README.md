@@ -87,7 +87,22 @@ grep -qx qidi-client /home/qidi/printer_data/moonraker.asvc ||
 
 `set -e` stops at the first failure, so the link is only made once the copy is there and reads as JSON.
 
-Then restart Moonraker. A firmware update may put a plain file back in place of the link. The driver then still writes its copy, but the printer stops seeing additions, so redo the link. Without the `moonraker.asvc` line, the new filaments still work at once, but the touchscreen shows them only after the printer is next switched on.
+Then restart Moonraker.
+
+**After a firmware update.** An update is likely to put QIDI's stock file back in place of the link. The printer then refuses the filaments the driver added: it answers `V2 filament not found` and leaves the slot as it was. The driver watches for this:
+
+- **Each slot it sets:** it reads the printer's answer. If the printer refuses an added filament, the driver sets the stock match instead (e.g. Generic PETG), so the slot isn't left with the old filament. It records the refusal in `last_printer_update` and uses the stock list until the link is back.
+- **Link check:** when it starts, after it reloads the list, and after a firmware change, it sends a slot the added filament it already holds (slots read from an RFID tag are skipped). Accepted or refused, the slot is unchanged, and the answer tells whether the printer reads the copy. `filament_list_link` in the health shows `linked`, `not linked` or `unverified` (no slot holds an added filament to test with).
+- **Firmware fingerprint:** each board's version and the time `.moonraker.conf.bkp` was written, which QIDI's updates rewrite. It is kept in `filament_custom/filaman-qidi-box.json` (or `filaman-qidi-box.state.json` if your list copy has that name), and replaced only once the link is confirmed on the new firmware. A change shows as `firmware.changed_from` until the link is confirmed on the new firmware.
+
+While the link is broken, or after a firmware change until the link is confirmed on the new firmware, adding filaments pauses (the **Sync filaments now** button says why). The firmware and an unconfirmed link are checked again every 10 minutes. The check only uses a loaded slot, reads it fresh just before sending, and never sends anything that couldn't be quoted safely in G-code. To restore it, copy the new stock file over the copy, so you keep anything QIDI added, then redo the link and run a sync. Your filaments are added back:
+
+```sh
+cp -p /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json \
+      /home/qidi/printer_data/config/filament_custom/filament-0.4.json
+```
+
+Then run the setup above. Filaments you added by hand and have no spool of aren't added back. Without the `moonraker.asvc` line, the new filaments still work at once, but the touchscreen shows them only after the printer is next switched on.
 
 ## Install
 
