@@ -1260,3 +1260,122 @@ def test_sync_with_no_list_path_does_nothing(world, monkeypatch):
     run(driver._poll())
     run(driver._maybe_sync())
     assert world.uploads == {} and driver.health()["last_filament_sync"] is None
+
+
+def test_the_button_shows_only_with_sync_on(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    [button] = driver.health()["sync_actions"]
+    assert button["action"] == "sync_filaments_now" and button["label"] == "Sync filaments now"
+    assert callable(getattr(driver, button["action"]))
+    assert world.driver().health()["sync_actions"] == []
+    assert world.driver(sync_filaments=True, printer_filament_list="").health()["sync_actions"] == []
+
+
+def test_the_button_syncs_straight_away(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    driver._connected = True
+    run(driver._poll())
+    driver._next_sync = module.time.monotonic() + 1000  # the timed check isn't due
+    record = run(driver.sync_filaments_now())
+    assert record["result"] == "added"
+    assert world.restarted == ["qidi-client", "klipper"]
+    # Again, with nothing new: silent success.
+    assert run(driver.sync_filaments_now())["result"] == "up to date"
+
+
+@pytest.mark.parametrize(
+    ("setup", "message"),
+    [
+        (lambda d, w: setattr(d, "_sync", False), "Turn on"),
+        (lambda d, w: setattr(d, "_connected", False), "isn't connected"),
+        (lambda d, w: setattr(d._tracker, "_in_job", True), "busy"),
+        (lambda d, w: setattr(w, "filament_list", None), "no filament list copy"),
+        (lambda d, w: setattr(w, "fail_klipper_restart", True), "Klipper restart failed"),
+        (lambda d, w: setattr(w, "fail_touchscreen", True), "touchscreen couldn't be restarted"),
+        # Started after the last poll: only the fresh check sees it.
+        (lambda d, w: setattr(w, "status", status(state="printing", used=1.0, loaded="slot0")),
+         "busy"),
+    ],
+)
+def test_the_button_reports_what_stopped_it(world, monkeypatch, setup, message):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    driver._connected = True
+    run(driver._poll())
+    setup(driver, world)
+    with pytest.raises(RuntimeError, match=message):
+        run(driver.sync_filaments_now())
+
+
+def test_the_button_reports_a_failed_request(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    run(driver._poll())
+
+    async def broken():
+        raise OSError("database busy")
+
+    driver._owned_filaments = broken
+    with pytest.raises(OSError, match="database busy"):
+        run(driver.sync_filaments_now())
+    assert driver.health()["last_filament_sync"]["result"] == "failed"
+    assert driver._next_sync - module.time.monotonic() <= module.SYNC_RETRY_SECONDS
+
+
+def test_the_button_waits_for_a_running_check(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    run(driver._poll())
+    order = []
+    owned = driver._owned_filaments
+
+    async def slow_owned():
+        order.append("start")
+        loop = asyncio.get_running_loop()
+        tick = loop.create_future()
+        loop.call_soon(tick.set_result, None)
+        await tick  # let the other caller run, if the lock allowed it
+        order.append("end")
+        return await owned()
+
+    driver._owned_filaments = slow_owned
+
+    async def both():
+        driver._next_sync = 0.0
+        await asyncio.gather(driver._sync_safely(), driver.sync_filaments_now())
+
+    run(both())
+    assert order == ["start", "end", "start", "end"]
+
+
+def test_the_button_is_busy_with_nothing_to_add_when_a_print_just_started(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    run(driver._poll())
+    world.status = status(state="printing", used=1.0, loaded="slot0")
+    with pytest.raises(RuntimeError, match="busy"):
+        run(driver.sync_filaments_now())
+
+
+def test_a_pending_reload_waits_for_a_print_that_just_started(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    driver._reload_pending = True
+    run(driver._poll())
+    world.status = status(state="printing", used=1.0, loaded="slot0")
+    driver._next_sync = 0.0
+    run(driver._sync_safely())
+    assert world.restarted == [] and world.service_posts == []
+    assert driver.health()["filament_reload_pending"] is True
+
+
+def test_the_button_never_reports_an_earlier_result(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    run(driver._poll())
+    assert run(driver.sync_filaments_now())["result"] == "up to date"
+    # Idle when clicked, busy by the time the button's own check runs (as after
+    # waiting for a timed check): the earlier "up to date" must not be reported.
+    answers = iter([True, False])
+    driver._idle = lambda: next(answers)
+    with pytest.raises(RuntimeError, match="busy"):
+        run(driver.sync_filaments_now())
