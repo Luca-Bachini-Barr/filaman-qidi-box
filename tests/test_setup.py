@@ -67,6 +67,10 @@ def test_script_links_the_list_and_is_idempotent(printer):
     assert json.loads(printer["copy"].read_text()) == {"QIDI PLA": {"filament_id": "QFA00"}}
     assert printer["copy"].with_name("filament-0.4.stock.json").exists()
 
+    # Run again before the driver cleaned up (its first answer was lost): Moonraker
+    # still has to be restarted.
+    assert parse_result(printer["run"]()).asvc == "added"
+    printer["out"].with_name("out.txt.asvc").unlink()
     again = parse_result(printer["run"]())
     assert again.ok and again.linked == "present" and again.asvc == "present"
     assert again.touchscreen == "unchanged"
@@ -101,6 +105,7 @@ def test_script_leaves_a_foreign_link_or_a_missing_list_alone(printer):
     printer["live"].symlink_to(other)
     assert parse_result(printer["run"]()).error.endswith("not to the copy")
     assert not printer["copy"].exists()
+    assert printer["live"].is_symlink() and printer["live"].resolve() == other.resolve()
     printer["live"].unlink()
     assert "is this a QIDI Q2?" in parse_result(printer["run"]()).error
     assert printer["asvc"].read_text() == "klipper\nmoonraker"
@@ -110,3 +115,26 @@ def test_script_refuses_a_list_that_isnt_one(printer):
     printer["live"].write_text("[]")
     assert parse_result(printer["run"]()).error == "couldn't merge the filament lists"
     assert not printer["live"].is_symlink()
+
+
+@pytest.mark.parametrize("damage", ["missing", "broken"])
+def test_script_rebuilds_a_linked_copy_that_is_missing_or_broken(printer, damage):
+    write(printer["live"], {"QIDI PLA": {"filament_id": "QFA00"}})
+    printer["run"]()
+    printer["out"].with_name("out.txt.asvc").unlink()
+    if damage == "missing":
+        printer["copy"].unlink()
+    else:
+        printer["copy"].write_text("{not json")
+    outcome = parse_result(printer["run"]())
+    assert outcome.ok and outcome.linked == "restored"
+    assert json.loads(printer["copy"].read_text()) == {"QIDI PLA": {"filament_id": "QFA00"}}
+    assert printer["live"].is_symlink()
+
+
+def test_script_wont_rebuild_without_the_stock_list(printer):
+    write(printer["live"], {"QIDI PLA": {"filament_id": "QFA00"}})
+    printer["run"]()
+    printer["copy"].with_name("filament-0.4.stock.json").unlink()
+    printer["copy"].write_text("[]")
+    assert "no stock list" in parse_result(printer["run"]()).error

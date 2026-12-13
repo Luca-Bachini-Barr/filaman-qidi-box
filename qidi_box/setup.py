@@ -30,16 +30,27 @@ _SAFE_PATH = re.compile(r"^/[A-Za-z0-9_./-]+$")
 
 # Arguments: list copy, result file, moonraker.asvc, touchscreen list. Every path is
 # absolute. The result file gets one line: "ok linked=… asvc=… touchscreen=… kept=…"
-# or "error: …".
+# or "error: …". linked is "added" (linked now), "restored" (the linked copy was
+# missing or broken and was rebuilt from the saved stock list) or "present".
 SCRIPT = r"""#!/bin/bash
 # Written by the FilaMan QIDI Box plugin, and deleted again once it has run.
 COPY="$1" OUT="$2" ASVC="$3" LIVE="$4"
+STOCK="${COPY%.*}.stock.json"
 finish() { echo "$*" > "$OUT.tmp" && mv -f "$OUT.tmp" "$OUT"; exit 0; }
 fail() { finish "error: $*"; }
+is_list() {
+  python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(not (isinstance(d, dict) and d))' "$1" 2>/dev/null
+}
 mkdir -p "$(dirname "$COPY")" || fail "couldn't create the folder for the list copy"
 linked=present kept=0
 if [ -L "$LIVE" ] && [ "$(readlink -f "$LIVE")" = "$(readlink -f "$COPY")" ]; then
-  [ -s "$COPY" ] || fail "the touchscreen's filament list links to the copy, but the copy is missing"
+  if ! is_list "$COPY"; then
+    # Linked, but the copy is missing or broken: rebuild it from the saved stock list.
+    is_list "$STOCK" || fail "the touchscreen's filament list links to the copy, which is missing or broken, and there's no stock list to rebuild it from"
+    [ ! -e "$COPY" ] || cp -p "$COPY" "${COPY%.*}.before-setup.json"
+    cp "$STOCK" "$COPY.tmp" && mv -f "$COPY.tmp" "$COPY" || fail "couldn't rebuild the list copy"
+    linked=restored
+  fi
 elif [ -L "$LIVE" ]; then
   fail "the touchscreen's filament list links to $(readlink "$LIVE"), not to the copy"
 elif [ ! -f "$LIVE" ]; then
@@ -76,6 +87,8 @@ os.replace(copy + ".tmp", copy)
 print(kept)
 PY
   ) || fail "couldn't merge the filament lists"
+  # Checked again just before linking: never replace a link made meanwhile.
+  [ ! -L "$LIVE" ] || fail "the touchscreen's filament list became a link while the setup ran"
   ln -sfn "$(readlink -f "$COPY")" "$LIVE" || fail "couldn't link the touchscreen's filament list"
   linked=added
 fi
@@ -83,14 +96,24 @@ asvc=present
 if ! grep -qx "qidi-client" "$ASVC" 2>/dev/null; then
   { if [ -s "$ASVC" ] && [ -n "$(tail -c1 "$ASVC")" ]; then echo; fi; echo qidi-client; } >> "$ASVC" \
     || fail "couldn't add qidi-client to $ASVC"
-  asvc=added
+  # Kept until the driver deletes it, so a rerun still says Moonraker must restart.
+  touch "$OUT.asvc"
 fi
+[ ! -e "$OUT.asvc" ] || asvc=added
 touchscreen=unchanged
-if [ "$linked" = added ]; then
+if [ "$linked" != present ]; then
   if systemctl restart qidi-client.service 2>/dev/null; then touchscreen=restarted; else touchscreen=failed; fi
 fi
 finish "ok linked=$linked asvc=$asvc touchscreen=$touchscreen kept=$kept"
 """
+
+
+MARKER = "Written by the FilaMan QIDI Box plugin"
+
+
+def written_by_setup(text: str) -> bool:
+    """Whether a script or command file is one the setup wrote."""
+    return MARKER in "\n".join(text.splitlines()[:3])
 
 
 def safe_path(path: str) -> bool:
@@ -103,7 +126,7 @@ def macro(script: str, copy: str, result: str, asvc: str, live: str = TOUCHSCREE
     if not all(safe_path(path) for path in paths):
         raise ValueError("the printer's folders have names the setup can't use")
     return (
-        "# Written by the FilaMan QIDI Box plugin for a one-off setup, and deleted again.\n"
+        f"# {MARKER} for a one-off setup, and deleted again.\n"
         f"[gcode_shell_command {MACRO_NAME}]\n"
         f"command: bash {script} {copy} {result} {asvc} {live}\n"
         f"timeout: {COMMAND_SECONDS}\n"
@@ -114,7 +137,7 @@ def macro(script: str, copy: str, result: str, asvc: str, live: str = TOUCHSCREE
 @dataclass
 class Outcome:
     ok: bool
-    linked: str = ""  # "added" (linked now) or "present" (already linked)
+    linked: str = ""  # "added" (linked now), "restored" (copy rebuilt) or "present"
     asvc: str = ""  # "added" or "present"
     touchscreen: str = ""  # "restarted", "failed" or "unchanged"
     kept: int = 0  # filaments the old copy added that the new list keeps
@@ -129,7 +152,7 @@ def parse_result(text: str) -> Outcome | None:
     if not line.startswith("ok "):
         return None
     fields = dict(part.split("=", 1) for part in line[3:].split() if "=" in part)
-    if fields.get("linked") not in ("added", "present") or fields.get("asvc") not in ("added", "present"):
+    if fields.get("linked") not in ("added", "restored", "present") or fields.get("asvc") not in ("added", "present"):
         return None
     try:
         kept = int(fields.get("kept") or 0)

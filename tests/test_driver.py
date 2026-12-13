@@ -131,6 +131,9 @@ class World:
         self.deleted = []
         self.texts = {}
         self.history = []
+        self.on_shell = None
+        self.fail_delete = set()
+        self.roots_wrapped = False
         monkeypatch.setattr(module, "async_session_maker", lambda: FakeSession(self))
         world = self
 
@@ -150,6 +153,8 @@ class World:
 
     def run_shell(self, Response):
         self.shell_runs += 1
+        if self.on_shell:
+            self.on_shell()
         if self.shell == "unknown":
             return Response(None, status_code=400, raw={"error": {
                 "code": 400, "message": 'Unknown command:"RUN_SHELL_COMMAND"'}})
@@ -191,15 +196,20 @@ class World:
                 if world.status is None:
                     raise OSError("printer off")
                 if url.endswith("/server/files/roots"):
-                    return Response([{"name": "gcodes", "path": "/home/mks/printer_data/gcodes"},
-                                     {"name": "config", "path": world.config_root}])
+                    roots = [{"name": "gcodes", "path": "/home/mks/printer_data/gcodes"},
+                             {"name": "config", "path": world.config_root}]
+                    return Response({"roots": roots} if world.roots_wrapped else roots)
                 if url.endswith("/server/files/directory?path=config/klipper-macros-qd"):
                     return Response({"files": []}, status_code=200 if world.macro_folder else 404)
                 if url.endswith("/server/info"):
                     return Response({"klippy_state": "ready"})
                 if "/server/files/config/" in url and url.split("/server/files/config/", 1)[1] in world.texts:
                     return Response(None, text=world.texts[url.split("/server/files/config/", 1)[1]])
-                if url.endswith("filaman-setup.txt"):
+                if "/server/files/config/" in url and isinstance(
+                        world.uploads.get(url.split("/server/files/config/", 1)[1]), str):
+                    return Response(None, text=world.uploads[url.split("/server/files/config/", 1)[1]])
+                if url.endswith(("filaman-setup.txt", "filaman-setup.txt.asvc", "filaman-setup.sh",
+                                 "zz_filaman_setup.cfg")):
                     return Response(None, status_code=404)
                 if url.endswith("/printer/info"):
                     if "klipper-macros-qd/zz_filaman_setup.cfg" in world.uploads and world.klipper_with_macro != "ready":
@@ -232,6 +242,8 @@ class World:
 
             async def delete(self, url):
                 path = url.split("/server/files/config/", 1)[1]
+                if path in world.fail_delete:
+                    return Response(None, status_code=500)
                 world.deleted.append(path)
                 found = world.uploads.pop(path, None) is not None or world.texts.pop(path, None) is not None
                 return Response("ok", status_code=200 if found else 404)
@@ -1779,7 +1791,8 @@ SETUP_FILES = ["klipper-macros-qd/zz_filaman_setup.cfg", "filament_custom/filama
 
 def setting_up(world, monkeypatch, clock, auto_setup=True, added=False):
     """A connected, idle printer with no list copy yet (unless the world says otherwise)."""
-    driver = syncing(world, monkeypatch, [], auto_setup=auto_setup)
+    config = {} if auto_setup is None else {"auto_setup": auto_setup}
+    driver = syncing(world, monkeypatch, [], **config)
     world.filament_list = None
     driver._connected = True
     if added:
@@ -1793,7 +1806,7 @@ def shell_runs(world):
 
 
 def test_auto_setup_is_off_by_default_and_its_button_shows_only_when_on(world, monkeypatch, clock):
-    driver = setting_up(world, monkeypatch, clock, auto_setup=False)
+    driver = setting_up(world, monkeypatch, clock, auto_setup=None)
     run(driver._sync_safely())
     assert shell_runs(world) == [] and world.restarted == []
     health = driver.health()
@@ -1956,3 +1969,128 @@ def test_a_repeated_refusal_doesnt_rerun_the_setup_for_hours(world, monkeypatch,
     run(driver._sync_safely())
     assert world.shell_runs == 1
     assert driver.health()["filament_list_link"]["state"] == "not linked"
+
+
+def test_files_of_yours_at_the_setup_paths_are_left_alone(world, monkeypatch, clock):
+    world.uploads["filament_custom/filaman-setup.sh"] = "#!/bin/sh\necho my own script\n"
+    driver = setting_up(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "unsupported" and "filament_custom/filaman-setup.sh" in setup["error"]
+    assert world.uploads["filament_custom/filaman-setup.sh"] == "#!/bin/sh\necho my own script\n"
+    assert world.deleted == [] and world.restarted == [] and shell_runs(world) == []
+
+
+def test_files_left_by_a_cut_off_setup_are_reused(world, monkeypatch, clock):
+    world.uploads["klipper-macros-qd/zz_filaman_setup.cfg"] = (
+        "# Written by the FilaMan QIDI Box plugin for a one-off setup, and deleted again.\n")
+    world.texts["filament_custom/filaman-setup.txt"] = "error: old\n"
+    driver = setting_up(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    assert driver.health()["last_printer_setup"]["result"] == "done"
+
+
+def test_moonraker_roots_wrapped_in_an_object_are_read(world, monkeypatch, clock):
+    world.roots_wrapped = True
+    driver = setting_up(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    assert driver.health()["last_printer_setup"]["result"] == "done"
+
+
+def test_slot_commands_wait_for_the_setup(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    held = []
+    world.on_shell = lambda: held.append(driver._slot_lock.locked())
+    run(driver._sync_safely())
+    assert held == [True]
+
+
+def test_a_print_started_before_klipper_restarts_stops_the_setup(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    real_upload = driver._upload
+
+    async def upload(folder, name, data):
+        await real_upload(folder, name, data)
+        if name == "zz_filaman_setup.cfg":
+            world.status["print_stats"]["state"] = "printing"
+
+    driver._upload = upload
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "printer busy" and setup["cleaned_up"] is True
+    # Nothing was loaded, so nothing is restarted; the files are gone again.
+    assert world.restarted == [] and shell_runs(world) == []
+    assert all(path in world.deleted for path in SETUP_FILES)
+
+
+def test_restarts_wait_for_a_print_that_started_during_the_setup(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+
+    def start_print():
+        world.status["print_stats"]["state"] = "printing"
+
+    world.on_shell = start_print
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "done" and setup["restarts_waiting_for_print"] == ["klipper", "moonraker"]
+    assert world.restarted == ["klipper"]  # only the one that loaded the command
+    # Not counted as linked until Klipper has loaded the list.
+    assert driver.health()["filament_list_link"]["state"] != "linked"
+    world.status["print_stats"]["state"] = "complete"
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert world.restarted == ["klipper", "klipper", "moonraker"]
+    assert driver._restarts_due == set()
+
+
+def test_a_cleanup_that_fails_fails_the_setup(world, monkeypatch, clock):
+    world.fail_delete = {"klipper-macros-qd/zz_filaman_setup.cfg"}
+    driver = setting_up(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "failed" and "zz_filaman_setup.cfg" in setup["error"]
+    assert setup["cleaned_up"] is False
+    assert (driver.health()["filament_list_link"] or {}).get("state") != "linked"
+    assert driver._setup_incomplete is True
+
+
+def test_the_touchscreen_is_restarted_through_moonraker_if_the_script_couldnt(world, monkeypatch, clock):
+    world.shell_result = "ok linked=added asvc=added touchscreen=failed kept=0"
+    driver = setting_up(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "done" and setup["touchscreen"] == "restarted"
+    assert world.restarted == ["klipper", "klipper", "moonraker", "qidi-client"]
+
+
+def test_a_touchscreen_that_cant_be_restarted_fails_the_setup(world, monkeypatch, clock):
+    world.shell_result = "ok linked=added asvc=present touchscreen=failed kept=0"
+    world.fail_touchscreen = True
+    driver = setting_up(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "failed" and "touchscreen" in setup["error"]
+
+
+def test_a_refused_filament_with_the_link_in_place_is_checked_again(world, monkeypatch, clock):
+    world.shell_result = "ok linked=present asvc=present touchscreen=unchanged kept=0"
+    driver = setting_up(world, monkeypatch, clock, added=True)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    world.refuse = {"Elegoo PETG"}
+    run(driver._sync_safely())
+    assert driver.health()["last_printer_setup"]["result"] == "done"
+    link = driver.health()["filament_list_link"]
+    assert link["state"] == "unverified" and "checking it again" in link["detail"]
+    assert driver._link_due is True
+
+
+def test_a_missing_copy_is_set_up_again_even_when_linked(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock, added=True)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    run(driver._sync_safely())
+    assert driver.health()["filament_list_link"]["state"] == "linked"
+    world.filament_list = None
+    clock[0] += module.SYNC_SECONDS + 1
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert driver.health()["last_printer_setup"]["reason"] == "no filament list copy on the printer"

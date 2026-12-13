@@ -73,19 +73,19 @@ It then writes the list back through Moonraker, keeping the old one as `filament
 
 **Printer setup (Q2).** Moonraker can only write inside its own folders, and it may only restart services listed in `moonraker.asvc`. So the touchscreen's list has to become a link to the copy, and `qidi-client` has to be added to `moonraker.asvc`. The driver can do this for you, or you can do it by hand.
 
-**Letting the driver do it.** Turn on **Set up and repair the printer automatically** (off by default, as it changes files outside Moonraker's folders). The driver then sets the printer up when the list copy is missing, and repairs it when the printer refuses an added filament or new firmware can't be shown to keep the link. It only does this while no print is running, after the link check. It looks every 10 minutes, and runs at most once every 6 hours, so a printer that refuses filaments for some other reason isn't restarted over and over. To do it straight away, click **Set up printer** on the printer's page (shown while the driver runs with the setting on). Each time it:
+**Letting the driver do it.** Turn on **Set up and repair the printer automatically** (off by default, as it changes files outside Moonraker's folders). The driver then sets the printer up when the list copy is missing, and repairs it when the printer refuses an added filament, when new firmware can't be shown to keep the link, or when the last setup didn't finish. It only does this while no print is running, after the link check. It looks every 10 minutes, and runs at most once every 6 hours, so a printer that refuses filaments for some other reason isn't restarted over and over. To do it straight away, click **Set up printer** on the printer's page (shown while the driver runs with the setting on). Each time it:
 
-1. Writes a small script next to the list copy (`filaman-setup.sh`) and a Klipper shell command in `klipper-macros-qd/zz_filaman_setup.cfg`. Stock Q2 firmware includes that folder from `printer.cfg` and ships `gcode_shell_command`. On a printer without that folder it stops, and writes nothing.
-2. Restarts Klipper to load the command, and runs it once. Klipper runs it as the `qidi` user. It's resent up to three times, as the first command after a restart can be lost.
+1. Writes a small script next to the list copy (`filaman-setup.sh`) and a Klipper shell command in `klipper-macros-qd/zz_filaman_setup.cfg`. Stock Q2 firmware includes that folder from `printer.cfg` and ships `gcode_shell_command`. On a printer without that folder it stops, and writes nothing. It also stops if a file of yours is at one of these paths; it only replaces files a setup wrote.
+2. Asks the printer again whether it's idle, restarts Klipper to load the command, and runs it once. Slot changes wait until the setup is done. Klipper runs it as the `qidi` user. It's resent up to three times, as the first command after a restart can be lost.
 3. The script:
-   - Leaves a link that's already in place alone.
+   - Leaves a link that's already in place alone. If the copy it links to is missing or isn't a filament list, it rebuilds it from `filament-0.4.stock.json`.
    - Otherwise it builds the copy from the touchscreen's list as it is now (QIDI's new stock list after an update). It keeps the filaments the old copy added, unless the new list has them or uses their id; the driver adds any it dropped back at the next sync.
    - Keeps `filament-0.4.stock.json` and the old copy as `filament-0.4.before-setup.json`, then links the list to the copy.
    - Adds `qidi-client` to `moonraker.asvc`, and restarts the touchscreen app if it made the link.
-   - It never touches a list that links somewhere else.
-4. Deletes the script, the command and its result file, then restarts Klipper (and Moonraker if `moonraker.asvc` changed), whether the setup worked or not.
+   - It never touches a list that links somewhere else, and checks again just before linking.
+4. Deletes the script, the command and its result file, then restarts Klipper (and Moonraker if `moonraker.asvc` changed), whether the setup worked or not. If a print has started in the meantime, the restarts wait until it's done.
 
-The last setup shows as `last_printer_setup` in the Debug Console: `done`, `failed` or `unsupported`, with the reason. After it, the link counts as confirmed, and a sync runs straight away.
+The last setup shows as `last_printer_setup` in the Debug Console: `done`, `failed` or `unsupported`, with the reason. A setup that couldn't clean up after itself or restart the touchscreen counts as failed. After a setup, the link counts as confirmed, and a sync runs straight away. The exception is when the printer had refused a filament though the link was already in place: then the link is tested again instead.
 
 **By hand.** As the `qidi` user (e.g. with a temporary `gcode_shell_command`):
 
