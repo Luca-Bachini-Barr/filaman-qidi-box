@@ -1457,6 +1457,79 @@ def test_the_button_waits_for_a_running_check(world, monkeypatch):
     assert order == ["start", "end", "start", "end"]
 
 
+def test_a_long_sync_carries_on_after_the_button_returns(world, monkeypatch):
+    monkeypatch.setattr(module, "BUTTON_WAIT_SECONDS", 0)
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    driver._connected = True
+    run(driver._poll())
+    driver._next_sync = module.time.monotonic() + 1000
+    owned = driver._owned_filaments
+
+    async def press():
+        release = asyncio.Event()
+
+        async def slow_owned():
+            await release.wait()
+            return await owned()
+
+        driver._owned_filaments = slow_owned
+        answer = await driver.sync_filaments_now()
+        # A second click while it runs is refused.
+        with pytest.raises(RuntimeError, match="already running"):
+            await driver.sync_filaments_now()
+        release.set()
+        return answer, await driver._sync_task
+
+    answer, record = run(press())
+    assert answer == {"result": "running", "detail": "see last_filament_sync"}
+    assert record["result"] == "added"
+    assert driver.health()["last_filament_sync"]["result"] == "added"
+    assert world.restarted == ["qidi-client", "klipper"]
+
+
+def test_a_sync_that_fails_after_the_button_returns_is_recorded(world, monkeypatch):
+    monkeypatch.setattr(module, "BUTTON_WAIT_SECONDS", 0)
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    run(driver._poll())
+
+    async def press():
+        release = asyncio.Event()
+
+        async def broken():
+            await release.wait()
+            raise OSError("database busy")
+
+        driver._owned_filaments = broken
+        answer = await driver.sync_filaments_now()
+        release.set()
+        with contextlib.suppress(OSError):
+            await driver._sync_task
+        return answer
+
+    assert run(press())["result"] == "running"
+    assert driver.health()["last_filament_sync"]["result"] == "failed"
+
+
+def test_stopping_the_driver_ends_a_running_sync(world, monkeypatch):
+    monkeypatch.setattr(module, "BUTTON_WAIT_SECONDS", 0)
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    run(driver._poll())
+
+    async def press():
+        async def stuck():
+            await asyncio.Event().wait()
+
+        driver._owned_filaments = stuck
+        await driver.sync_filaments_now()
+        driver._client = None  # the fake client has nothing to close
+        await driver.stop()
+        return driver._sync_task
+
+    assert run(press()).cancelled()
+
+
 def test_the_button_is_busy_with_nothing_to_add_when_a_print_just_started(world, monkeypatch):
     driver = syncing(world, monkeypatch, [])
     driver._connected = True

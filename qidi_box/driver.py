@@ -95,6 +95,12 @@ BUTTON_WAIT_SECONDS = 8.0
 SETUP_ATTEMPTS = 3
 
 
+def _retrieve(task: asyncio.Task) -> None:
+    """Mark a button's task's failure as seen: its record already holds it."""
+    if not task.cancelled():
+        task.exception()
+
+
 def _error_text(response: Any) -> str:
     """Moonraker's error message from a failed request, or ""."""
     try:
@@ -208,6 +214,7 @@ class Driver(BaseDriver):
         self._setup_incomplete = False
         self._restarts_due: set[str] = set()
         self._setup_task: asyncio.Task | None = None
+        self._sync_task: asyncio.Task | None = None
 
     def validate_config(self) -> None:
         if not self._url.startswith(("http://", "https://")):
@@ -222,10 +229,11 @@ class Driver(BaseDriver):
 
     async def stop(self) -> None:
         self._running = False
-        if self._setup_task and not self._setup_task.done():
-            self._setup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._setup_task
+        for task in (self._setup_task, self._sync_task):
+            if task and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
         if self._task:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -864,7 +872,10 @@ class Driver(BaseDriver):
 
         FilaMan shows nothing on success. Anything that stops the check (sync off,
         printer offline or busy, a failed request or restart) is raised, and FilaMan
-        shows the message.
+        shows the message. A check that adds filaments restarts Klipper, which takes
+        longer than FilaMan waits for a button when another of its workers took the
+        click: so it runs as a task of its own, and if it isn't done within
+        BUTTON_WAIT_SECONDS it carries on and its result is in last_filament_sync.
         """
         if not self._sync or not self._filament_list:
             raise RuntimeError("Turn on 'Add my filaments to the printer' in the printer's settings first")
@@ -872,7 +883,16 @@ class Driver(BaseDriver):
             raise RuntimeError("The printer isn't connected")
         if not self._idle():
             raise RuntimeError("The printer is busy; try again when it's idle")
-        record = await self._sync_safely(force=True)
+        if self._sync_task and not self._sync_task.done():
+            raise RuntimeError("A filament sync is already running")
+        self._sync_task = asyncio.create_task(self._sync_safely(force=True))
+        # A failure after the button has returned is in last_filament_sync; this
+        # only keeps asyncio from reporting it as never retrieved.
+        self._sync_task.add_done_callback(_retrieve)
+        done, _ = await asyncio.wait({self._sync_task}, timeout=BUTTON_WAIT_SECONDS)
+        if not done:
+            return {"result": "running", "detail": "see last_filament_sync"}
+        record = self._sync_task.result()
         if record is None:
             raise RuntimeError("The printer is busy; try again when it's idle")
         result = str(record.get("result") or "")
@@ -1123,6 +1143,7 @@ class Driver(BaseDriver):
         if self._setup_task and not self._setup_task.done():
             raise RuntimeError("The printer is already being set up")
         self._setup_task = asyncio.create_task(self._button_setup())
+        self._setup_task.add_done_callback(_retrieve)
         done, _ = await asyncio.wait({self._setup_task}, timeout=BUTTON_WAIT_SECONDS)
         if not done:
             return {"result": "running", "detail": "see last_printer_setup"}
