@@ -3,8 +3,8 @@
   "name": "QIDI Box",
   "driver_key": "qidi_box",
   "plugin_type": "driver",
-  "version": "0.5.0",
-  "description": "Tracks filament per QIDI Box slot on Moonraker printers such as the Q2. Charges each spool for what its slot used, sets a slot's colour and filament on the printer when you assign a spool, and can add the filaments you have spools of to the printer's filament list.",
+  "version": "0.6.0",
+  "description": "Tracks filament per QIDI Box slot on Moonraker printers such as the Q2. Charges each spool for what its slot used, sets a slot's colour and filament on the printer when you assign a spool, and can add the filaments you have spools of to the printer's filament list, setting the printer up for that itself if you let it.",
   "author": "Luca-Bachini-Barr",
   "homepage": "https://github.com/Luca-Bachini-Barr/filaman-qidi-box",
   "dependencies": [],
@@ -36,7 +36,13 @@
       "sync_filaments": {
         "type": "boolean",
         "title": "Add my filaments to the printer",
-        "description": "Add the filaments you have spools of to the printer's filament list when they're missing, then restart Klipper and the touchscreen to load it. Only while no print is running. Needs the one-time printer setup in the README.",
+        "description": "Add the filaments you have spools of to the printer's filament list when they're missing, then restart Klipper and the touchscreen to load it. Only while no print is running. Needs the one-time printer setup: turn on the next setting to have it done for you, or see the README.",
+        "default": false
+      },
+      "auto_setup": {
+        "type": "boolean",
+        "title": "Set up and repair the printer automatically",
+        "description": "Lets the plugin change files on the printer: it links the touchscreen's filament list to the copy above and lets Moonraker restart the touchscreen, by running a one-off command through Klipper that it deletes again. Done when the copy is missing or a firmware update undid the link, only while no print is running, and from the Set up printer button. QIDI Q2 on stock firmware only.",
         "default": false
       }
     },

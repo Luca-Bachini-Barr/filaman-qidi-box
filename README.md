@@ -71,7 +71,23 @@ With **Add my filaments to the printer** turned on, the driver checks the printe
 
 It then writes the list back through Moonraker, keeping the old one as `filament-0.4.previous.json`. It then restarts the touchscreen app, then Klipper, so the touchscreen shows the new filaments and the Box accepts them. To check straight away rather than wait up to 10 minutes, click **Sync filaments now** on the printer's page in FilaMan (next to **Debug Console**; shown while the driver runs with the setting on). The button reads *Running…* until the check is done, which takes about a minute if something is added, as it waits for Klipper. Success shows nothing. A reason is shown if it couldn't run, for example while printing. Details are in `last_filament_sync` in the Debug Console. All of this happens only while no print is running. It asks the printer again just before writing the list and before restarting Klipper. If a print has started by then, Klipper's restart waits for the next check. A Klipper restart that fails, or doesn't come back within 90 seconds, is retried at the next check, which comes a minute later after any failure. Before writing, it reads the list again and plans against that, so an edit made in the meantime is kept. The driver's health shows the last check as `last_filament_sync`.
 
-**One-time printer setup (Q2).** Moonraker can only write inside its own folders, and it may only restart services listed in `moonraker.asvc`. So, as the `qidi` user (e.g. with a temporary `gcode_shell_command`):
+**Printer setup (Q2).** Moonraker can only write inside its own folders, and it may only restart services listed in `moonraker.asvc`. So the touchscreen's list has to become a link to the copy, and `qidi-client` has to be added to `moonraker.asvc`. The driver can do this for you, or you can do it by hand.
+
+**Letting the driver do it.** Turn on **Set up and repair the printer automatically** (off by default, as it changes files outside Moonraker's folders). The driver then sets the printer up when the list copy is missing, and repairs it when the printer refuses an added filament or new firmware can't be shown to keep the link. It only does this while no print is running, after the link check. It looks every 10 minutes, and runs at most once every 6 hours, so a printer that refuses filaments for some other reason isn't restarted over and over. To do it straight away, click **Set up printer** on the printer's page (shown while the driver runs with the setting on). Each time it:
+
+1. Writes a small script next to the list copy (`filaman-setup.sh`) and a Klipper shell command in `klipper-macros-qd/zz_filaman_setup.cfg`. Stock Q2 firmware includes that folder from `printer.cfg` and ships `gcode_shell_command`. On a printer without that folder it stops, and writes nothing.
+2. Restarts Klipper to load the command, and runs it once. Klipper runs it as the `qidi` user. It's resent up to three times, as the first command after a restart can be lost.
+3. The script:
+   - Leaves a link that's already in place alone.
+   - Otherwise it builds the copy from the touchscreen's list as it is now (QIDI's new stock list after an update). It keeps the filaments the old copy added, unless the new list has them or uses their id; the driver adds any it dropped back at the next sync.
+   - Keeps `filament-0.4.stock.json` and the old copy as `filament-0.4.before-setup.json`, then links the list to the copy.
+   - Adds `qidi-client` to `moonraker.asvc`, and restarts the touchscreen app if it made the link.
+   - It never touches a list that links somewhere else.
+4. Deletes the script, the command and its result file, then restarts Klipper (and Moonraker if `moonraker.asvc` changed), whether the setup worked or not.
+
+The last setup shows as `last_printer_setup` in the Debug Console: `done`, `failed` or `unsupported`, with the reason. After it, the link counts as confirmed, and a sync runs straight away.
+
+**By hand.** As the `qidi` user (e.g. with a temporary `gcode_shell_command`):
 
 ```sh
 set -e
@@ -95,7 +111,7 @@ Then restart Moonraker.
 - **Link check:** when it starts, after it reloads the list, and after a firmware change, it sends a slot the added filament it already holds (slots read from an RFID tag are skipped). Accepted or refused, the slot is unchanged, and the answer tells whether the printer reads the copy. `filament_list_link` in the health shows `linked`, `not linked` or `unverified` (no slot holds an added filament to test with).
 - **Firmware fingerprint:** each board's version and the time `.moonraker.conf.bkp` was written, which QIDI's updates rewrite. It is kept in `filament_custom/filaman-qidi-box.json` (or `filaman-qidi-box.state.json` if your list copy has that name), and replaced only once the link is confirmed on the new firmware. A change shows as `firmware.changed_from` until the link is confirmed on the new firmware.
 
-While the link is broken, or after a firmware change until the link is confirmed on the new firmware, adding filaments pauses (the **Sync filaments now** button says why). The firmware and an unconfirmed link are checked again every 10 minutes. The check only uses a loaded slot, reads it fresh just before sending, and never sends anything that couldn't be quoted safely in G-code. To restore it, copy the new stock file over the copy, so you keep anything QIDI added, then redo the link and run a sync. Your filaments are added back:
+While the link is broken, or after a firmware change until the link is confirmed on the new firmware, adding filaments pauses (the **Sync filaments now** button says why). The firmware and an unconfirmed link are checked again every 10 minutes. The check only uses a loaded slot, reads it fresh just before sending, and never sends anything that couldn't be quoted safely in G-code. With **Set up and repair the printer automatically** on, the driver repairs it as above. To restore it by hand, copy the new stock file over the copy, so you keep anything QIDI added, then redo the link and run a sync. Your filaments are added back:
 
 ```sh
 cp -p /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json \
