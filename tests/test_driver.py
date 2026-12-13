@@ -1337,8 +1337,16 @@ def test_sync_goes_on_if_the_touchscreen_cant_be_restarted(world, monkeypatch):
     assert world.service_posts == ["qidi-client"]  # asked, and refused
     sync = driver.health()["last_filament_sync"]
     assert sync["result"] == "added" and sync["klipper_restarted"]
-    assert sync["touchscreen_restarted"] is False
+    assert sync["touchscreen_restarted"] is False and sync["touchscreen_restart_owed"] is True
+    # Klipper is done; the touchscreen stays owed, and is restarted at the next check.
+    assert driver.health()["restarts_owed"] == {"reload": ["touchscreen"]}
+    world.fail_touchscreen = False
+    world.restarted.clear()
+    driver._next_sync = 0.0
+    run(driver._maybe_sync())
+    assert world.restarted == ["qidi-client"]
     assert driver.health()["filament_reload_pending"] is False
+    assert driver.health()["restarts_owed"] is None
 
 
 def sync_present(driver):
@@ -1370,7 +1378,7 @@ def test_a_failed_reload_is_retried_with_nothing_new_to_add(world, monkeypatch):
     run(driver._maybe_sync())
     sync = driver.health()["last_filament_sync"]
     assert sync["added"] == [] and sync["result"] == "reloading"
-    assert world.restarted == ["qidi-client", "klipper"]
+    assert world.restarted == ["klipper"]  # the touchscreen was done the first time
     assert driver.health()["filament_reload_pending"] is False
 
 
@@ -2861,3 +2869,242 @@ def test_restarts_are_kept_when_the_printer_doesnt_answer_during_the_cleanup(wor
         run(driver._sync_safely())
     assert "moonraker" not in world.restarted
     assert {"klipper", "moonraker"} <= driver._restarts_due
+
+
+STATE = "filament_custom/filaman-qidi-box.json"
+
+
+def test_a_reload_owed_when_filaman_restarts_is_done_by_the_next_driver(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    world.fail_klipper_restart = True
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert world.uploads[STATE]["restarts_owed"] == {"reload": ["klipper"]}
+    # FilaMan restarts: a new driver, with nothing left to add.
+    world.fail_klipper_restart = False
+    world.restarted.clear()
+    written = world.filament_list
+    again = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    world.filament_list = written  # the list on the printer is the one written
+    run(again._poll())
+    record = run(again._sync_safely())
+    assert record["added"] == [] and record["result"] == "reloading"
+    assert world.restarted == ["klipper"]
+    assert "restarts_owed" not in world.uploads[STATE]
+    assert again.health()["restarts_owed"] is None
+
+
+def test_the_reload_is_owed_before_the_list_is_written(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    run(driver._poll())
+    upload = driver._upload
+    seen = []
+
+    async def watch(folder, name, data):
+        if name == "filament-0.4.json":
+            seen.append((world.uploads.get(STATE) or {}).get("restarts_owed"))
+        await upload(folder, name, data)
+
+    driver._upload = watch
+    run(driver._maybe_sync())
+    assert seen == [{"reload": ["klipper", "touchscreen"]}]
+
+
+def test_the_list_isnt_written_if_the_owed_reload_cant_be_saved(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    world.fail_state_upload = True
+    run(driver._poll())
+    with pytest.raises(Exception):
+        run(driver._sync_safely())
+    assert "filament_custom/filament-0.4.json" not in world.uploads
+    assert driver.health()["last_filament_sync"]["result"] == "failed"
+
+
+def test_saving_whats_owed_keeps_the_firmware_record(world, monkeypatch):
+    world.uploads[STATE] = {"firmware": {"mcu": "02.01.01.09"}}
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    world.fail_klipper_restart = True
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert world.uploads[STATE]["firmware"] == {"mcu": "02.01.01.09"}
+    assert world.uploads[STATE]["restarts_owed"] == {"reload": ["klipper"]}
+
+
+def test_setup_restarts_owed_when_filaman_restarts_are_done_by_the_next_driver(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+
+    def start_print():
+        world.status["print_stats"]["state"] = "printing"
+
+    world.on_shell = start_print
+    run(driver._sync_safely())
+    assert world.uploads[STATE]["restarts_owed"] == {"setup": ["klipper", "moonraker"]}
+    # The print ends, and FilaMan restarts before the driver got to them.
+    world.status["print_stats"]["state"] = "complete"
+    world.on_shell = None
+    world.restarted.clear()
+    again = syncing(world, monkeypatch, [], auto_setup=True)
+    again._connected = True
+    run(again._poll())
+    run(again._sync_safely())
+    assert world.restarted[:3] == ["klipper", "moonraker", "qidi-client"]
+    assert again.health()["restarts_owed"] is None
+    assert "restarts_owed" not in world.uploads[STATE]
+
+
+def test_the_setups_restarts_are_owed_before_its_result_files_go(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    delete = driver._delete
+    seen = []
+
+    async def watch(path):
+        if path.endswith("filaman-setup.txt.asvc"):
+            seen.append((world.uploads.get(STATE) or {}).get("restarts_owed"))
+        await delete(path)
+
+    driver._delete = watch
+    run(driver._sync_safely())
+    assert seen == [{"setup": ["klipper", "moonraker"]}]
+    assert driver.health()["last_printer_setup"]["result"] == "done"
+    assert driver.health()["restarts_owed"] is None
+
+
+def test_restarts_owed_meanwhile_are_saved_even_if_the_printer_had_some(world, monkeypatch):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"]}}
+    driver = syncing(world, monkeypatch, [])
+    driver._reload_owed.add("klipper")  # owed before the state could be read
+    run(driver._save_owed(strict=True))
+    assert world.uploads[STATE]["restarts_owed"] == {"reload": ["klipper", "touchscreen"]}
+
+
+def test_a_failed_save_is_tried_again_at_the_next_check(world, monkeypatch):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"]}}
+    driver = syncing(world, monkeypatch, [])
+    run(driver._poll())
+    world.fail_state_upload = True
+    run(driver._sync_safely())  # the touchscreen restart works; saving that doesn't
+    assert driver.health()["restarts_owed"] is None
+    assert world.uploads[STATE]["restarts_owed"] == {"reload": ["touchscreen"]}
+    world.fail_state_upload = False
+    run(driver._sync_safely())
+    assert "restarts_owed" not in world.uploads[STATE]
+
+
+def test_an_owed_touchscreen_restart_is_done_with_the_sync_off(world, monkeypatch, clock):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"]}}
+    driver = world.driver(auto_setup=True)  # sync_filaments off
+    monkeypatch.setattr(module.asyncio, "sleep", _no_sleep)
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert "qidi-client" in world.restarted
+    assert driver.health()["restarts_owed"] is None
+
+
+def test_setup_results_are_kept_if_the_restarts_owed_cant_be_saved(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    before = []
+
+    def from_the_cleanup_on():
+        world.fail_state_upload = True
+        before.append(len(world.deleted))  # the old result file went before the run
+
+    world.on_shell = from_the_cleanup_on
+    with contextlib.suppress(Exception):  # the sync after it can't save either
+        run(driver._sync_safely())
+    cleaned = world.deleted[before[0]:]
+    assert "klipper-macros-qd/zz_filaman_setup.cfg" in cleaned
+    assert "filament_custom/filaman-setup.sh" in cleaned
+    assert not any("filaman-setup.txt" in path for path in cleaned)
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "failed" and setup["cleaned_up"] is False
+
+
+def test_an_owed_klipper_restart_removes_a_cut_off_setups_command_first(world, monkeypatch, clock):
+    macro = "klipper-macros-qd/zz_filaman_setup.cfg"
+    world.uploads[macro] = "# Written by the FilaMan QIDI Box plugin for a one-off setup, and deleted again.\n"
+    world.uploads[STATE] = {"restarts_owed": {"setup": ["klipper"]}}
+    driver = setting_up(world, monkeypatch, clock)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    order = []
+    delete, restart = driver._delete, driver._restart_klipper
+
+    async def watch_delete(path):
+        order.append(("delete", path))
+        await delete(path)
+
+    async def watch_restart(*args, **kwargs):
+        order.append(("restart", "klipper"))
+        return await restart(*args, **kwargs)
+
+    driver._delete, driver._restart_klipper = watch_delete, watch_restart
+    run(driver._sync_safely())
+    assert order.index(("delete", macro)) < order.index(("restart", "klipper"))
+    assert driver.health()["restarts_owed"] is None
+
+
+def test_an_owed_restart_that_keeps_failing_isnt_tried_every_poll(world, monkeypatch, clock):
+    world.uploads[STATE] = {"restarts_owed": {"setup": ["klipper"]}}
+    driver = setting_up(world, monkeypatch, clock)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    world.fail_klipper_restart = True
+    run(driver._sync_safely())
+    run(driver._sync_safely())
+    assert driver.health()["restarts_owed"] == {"setup": ["klipper"]}
+    assert driver._next_restart_due > module.time.monotonic()
+
+
+def test_a_failed_touchscreen_restart_is_owed_before_the_setups_results_go(world, monkeypatch, clock):
+    world.shell_result = "ok linked=present asvc=present touchscreen=failed kept=2"
+    driver = setting_up(world, monkeypatch, clock)
+    delete = driver._delete
+    seen = []
+
+    async def watch(path):
+        if path.endswith("filaman-setup.txt.asvc"):
+            seen.append((world.uploads.get(STATE) or {}).get("restarts_owed"))
+        await delete(path)
+
+    driver._delete = watch
+    run(driver._sync_safely())
+    assert seen and "touchscreen" in seen[0].get("reload", [])
+
+
+def test_a_touchscreen_restart_after_an_owed_moonraker_restart_is_crossed_off(world, monkeypatch, clock):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"], "setup": ["moonraker"]}}
+    driver = setting_up(world, monkeypatch, clock)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    run(driver._sync_safely())
+    assert world.restarted.count("qidi-client") == 1
+    assert driver.health()["restarts_owed"] is None
+
+
+def test_each_setup_restart_is_crossed_off_before_the_next(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    restart = driver._restart_moonraker
+    seen = []
+
+    async def watch():
+        seen.append((world.uploads.get(STATE) or {}).get("restarts_owed"))
+        return await restart()
+
+    driver._restart_moonraker = watch
+    run(driver._sync_safely())
+    assert seen == [{"setup": ["moonraker"]}]
+
+
+def test_no_touchscreen_retry_with_sync_and_setup_off(world, monkeypatch):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"]}}
+    driver = world.driver()
+    monkeypatch.setattr(module.asyncio, "sleep", _no_sleep)
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert "qidi-client" not in world.restarted
+
+
+def test_a_sync_reload_removes_a_cut_off_setups_command_first(world, monkeypatch):
+    macro = "klipper-macros-qd/zz_filaman_setup.cfg"
+    world.uploads[macro] = "# Written by the FilaMan QIDI Box plugin for a one-off setup, and deleted again.\n"
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert macro in world.deleted and "klipper" in world.restarted

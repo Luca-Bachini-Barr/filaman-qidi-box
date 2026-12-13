@@ -192,8 +192,19 @@ class Driver(BaseDriver):
         self._sync = config.get("sync_filaments", False) is True
         self._next_sync = 0.0
         self._last_sync: dict[str, Any] | None = None
-        # A written list Klipper hasn't loaded yet.
-        self._reload_pending = False
+        # Restarts owed for a written list ("touchscreen", "klipper") that haven't
+        # been done yet. Kept on the printer with the setup's put-off restarts
+        # (_restarts_due), so a FilaMan restart doesn't lose them.
+        self._reload_owed: set[str] = set()
+        # The state file's contents as last read or written, and the restarts owed
+        # as last saved there; whether they have been read back since the start.
+        self._state_doc: dict[str, Any] | None = None
+        self._owed_saved: dict[str, Any] | None = None
+        self._owed_loaded = False
+        # One state-file read or write at a time, so an older copy never lands last.
+        self._state_lock = asyncio.Lock()
+        self._next_touchscreen_retry = 0.0
+        self._next_restart_due = 0.0
         # The timed check and the printer page's button never run at once.
         self._sync_lock = asyncio.Lock()
         # Whether the printer uses the list copy: None until a check could tell.
@@ -670,18 +681,89 @@ class Driver(BaseDriver):
         return folder, name
 
     async def _read_state(self) -> dict[str, Any] | None:
+        async with self._state_lock:
+            return await self._read_state_unlocked()
+
+    async def _read_state_unlocked(self) -> dict[str, Any] | None:
         folder, name = self._state_path()
         path = f"{folder}/{name}" if folder else name
         response = await self._client.get(f"{self._url}/server/files/config/{quote(path)}")
         if response.status_code == 404:
+            self._state_doc = {}
             return None
         response.raise_for_status()
         data = response.json()
-        return data if isinstance(data, dict) else None
+        data = data if isinstance(data, dict) else None
+        self._state_doc = dict(data or {})
+        return data
 
     async def _write_state(self, data: dict[str, Any]) -> None:
-        folder, name = self._state_path()
-        await self._upload(folder, name, data)
+        """Update keys of the state file, keeping the rest; a None value removes one."""
+        async with self._state_lock:
+            doc = dict(self._state_doc or {})
+            doc.update(data)
+            doc = {key: value for key, value in doc.items() if value is not None}
+            folder, name = self._state_path()
+            await self._upload(folder, name, doc)
+            self._state_doc = doc
+
+    @property
+    def _reload_pending(self) -> bool:
+        """A written list the printer hasn't loaded yet."""
+        return bool(self._reload_owed)
+
+    @_reload_pending.setter
+    def _reload_pending(self, value: bool) -> None:
+        self._reload_owed = {"touchscreen", "klipper"} if value else set()
+
+    def _owed(self) -> dict[str, Any] | None:
+        owed = {"reload": sorted(self._reload_owed), "setup": sorted(self._restarts_due)}
+        owed = {key: value for key, value in owed.items() if value}
+        return owed or None
+
+    async def _load_owed(self) -> None:
+        """Take back the restarts owed when FilaMan (or the driver) last stopped."""
+        if self._owed_loaded or not self._filament_list:
+            return
+        stored = (await self._read_state() or {}).get("restarts_owed")
+        stored = stored if isinstance(stored, dict) else {}
+
+        def names(key: str, allowed: set[str]) -> set[str]:
+            value = stored.get(key)
+            return {item for item in value if item in allowed} if isinstance(value, list) else set()
+
+        reload, setup = names("reload", {"touchscreen", "klipper"}), names("setup", {"klipper", "moonraker"})
+        if reload or setup:
+            logger.info("QIDI Box printer %s: restarts still owed from before: %s",
+                        self.printer_id, ", ".join(sorted(reload | setup)))
+        # What's on the printer, not merged with what this driver owes meanwhile:
+        # anything new is still to be saved.
+        on_disk = {"reload": sorted(reload), "setup": sorted(setup)}
+        self._owed_saved = {key: value for key, value in on_disk.items() if value} or None
+        self._reload_owed |= reload
+        self._restarts_due |= setup
+        self._owed_loaded = True
+
+    async def _save_owed(self, strict: bool = False) -> None:
+        """Keep the restarts owed on the printer, if they changed.
+
+        Strict (before writing what they're owed for) raises a failure; otherwise
+        it's logged and tried again with the next change.
+        """
+        if not self._filament_list:
+            return
+        try:
+            await self._load_owed()
+            owed = self._owed()
+            if owed == self._owed_saved:
+                return
+            await self._write_state({"restarts_owed": owed})
+            self._owed_saved = owed
+        except Exception as err:
+            if strict:
+                raise
+            logger.warning("QIDI Box printer %s: couldn't save the restarts owed: %s",
+                           self.printer_id, str(err) or type(err).__name__)
 
     async def _check_firmware(self) -> None:
         """Compare the firmware with the one the link was last confirmed on.
@@ -880,6 +962,21 @@ class Driver(BaseDriver):
         """
         async with self._sync_lock:
             try:
+                await self._load_owed()
+            except Exception as err:  # tried again at the next check
+                logger.warning("QIDI Box printer %s: couldn't read the restarts owed: %s",
+                               self.printer_id, str(err) or type(err).__name__)
+            else:
+                # A save that failed earlier is tried again (only if it differs).
+                await self._save_owed()
+            try:
+                await self._retry_touchscreen()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                logger.warning("QIDI Box printer %s: touchscreen restart: %s",
+                               self.printer_id, str(err) or type(err).__name__)
+            try:
                 await self._maybe_check_link(force=force and self._list_linked is False)
             except asyncio.CancelledError:
                 raise
@@ -1027,9 +1124,12 @@ class Driver(BaseDriver):
         if result.added:
             folder, _, name = self._filament_list.rpartition("/")
             stem = name.rsplit(".", 1)[0]
+            # Owed before the list is written, so a FilaMan restart in between
+            # still reloads it.
+            self._reload_owed |= {"touchscreen", "klipper"}
+            await self._save_owed(strict=True)
             await self._upload(folder, f"{stem}.previous.json", current)
             await self._upload(folder, name, result.data)
-            self._reload_pending = True
             logger.info(
                 "QIDI Box printer %s: added %s to the printer's filament list",
                 self.printer_id,
@@ -1047,24 +1147,37 @@ class Driver(BaseDriver):
             return record
         # The touchscreen first: if FilaMan stops while Klipper restarts, the
         # touchscreen has still loaded the new list. It copes with Klipper restarting.
-        record["touchscreen_restarted"] = await self._restart_touchscreen()
-        if not await self._idle_now():
-            record["result"] = "written, Klipper restart waits for the print"
-            record["klipper_restarted"] = False
-            return record
-        if self._sync_paused(record):
-            return record
-        record["klipper_restarted"] = await self._restart_klipper()
-        if not record["klipper_restarted"]:
-            record["result"] = (
-                "written, Klipper restart waits for the print" if self._klipper_state == "busy"
-                else "written, Klipper restart failed, will retry"
-            )
-            return record
-        self._reload_pending = False
+        if "touchscreen" in self._reload_owed:
+            record["touchscreen_restarted"] = await self._restart_touchscreen()
+            if record["touchscreen_restarted"]:
+                self._reload_owed.discard("touchscreen")
+                await self._save_owed()
+        if "klipper" in self._reload_owed:
+            if not await self._idle_now():
+                record["result"] = "written, Klipper restart waits for the print"
+                record["klipper_restarted"] = False
+                return record
+            if self._sync_paused(record):
+                return record
+            # A cut-off setup's command would be loaded again by the restart.
+            if not await self._remove_setup_leftovers():
+                record["result"] = "written, Klipper restart failed, will retry"
+                record["klipper_restarted"] = False
+                return record
+            record["klipper_restarted"] = await self._restart_klipper()
+            if not record["klipper_restarted"]:
+                record["result"] = (
+                    "written, Klipper restart waits for the print" if self._klipper_state == "busy"
+                    else "written, Klipper restart failed, will retry"
+                )
+                return record
+            self._reload_owed.discard("klipper")
+            await self._save_owed()
+            # Check the printer loaded it, once the Box has settled after the restart.
+            self._link_due = True
+        # A touchscreen restart that failed stays owed: tried again at the next check.
+        record["touchscreen_restart_owed"] = "touchscreen" in self._reload_owed
         self._next_sync = time.monotonic() + SYNC_SECONDS
-        # Check the printer loaded it, once the Box has settled after the restart.
-        self._link_due = True
         return record
 
     async def _upload(self, folder: str, name: str, data: dict[str, Any] | str) -> None:
@@ -1175,8 +1288,11 @@ class Driver(BaseDriver):
         if self._link_due or not self._box_settled() or not self._idle():
             return
         if self._restarts_due:
-            if await self._idle_now():
+            # A restart that keeps failing is tried every SYNC_SECONDS, not every poll.
+            if time.monotonic() >= self._next_restart_due and await self._idle_now():
                 await self._restart_due()
+                if self._restarts_due:
+                    self._next_restart_due = time.monotonic() + SYNC_SECONDS
             return
         if time.monotonic() < self._next_setup:
             return
@@ -1193,6 +1309,42 @@ class Driver(BaseDriver):
             return
         await self._set_up(reason)
 
+    async def _retry_touchscreen(self) -> None:
+        """Restart the touchscreen app if that's all that's owed (sync on or off).
+
+        A reload that still owes Klipper is the sync's; while Moonraker's restart is
+        owed, Moonraker would refuse. Tried every SYNC_SECONDS, while idle.
+        """
+        if "touchscreen" not in self._reload_owed or "klipper" in self._reload_owed:
+            return
+        if not (self._sync or self._auto_setup):
+            return  # both turned off: the driver leaves the printer's services alone
+        if "moonraker" in self._restarts_due or time.monotonic() < self._next_touchscreen_retry:
+            return
+        self._next_touchscreen_retry = time.monotonic() + SYNC_SECONDS
+        if await self._idle_or_busy() and await self._restart_touchscreen():
+            self._reload_owed.discard("touchscreen")
+            await self._save_owed()
+
+    async def _remove_setup_leftovers(self) -> bool:
+        """Delete a cut-off setup's command and script before an owed Klipper restart.
+
+        Only the setup's own files, so the restart unloads the shell command rather
+        than reloading it. False if one couldn't be checked or deleted.
+        """
+        folder = self._filament_list.rpartition("/")[0]
+        script = f"{folder}/{printer_setup.SCRIPT_FILE}" if folder else printer_setup.SCRIPT_FILE
+        for path in (f"{printer_setup.MACRO_FOLDER}/{printer_setup.MACRO_FILE}", script):
+            try:
+                text = await self._read_text(path, strict=True)
+                if text is not None and printer_setup.written_by_setup(text):
+                    await self._delete(path)
+            except Exception as err:
+                logger.warning("QIDI Box printer %s: couldn't remove %s: %s",
+                               self.printer_id, path, str(err) or type(err).__name__)
+                return False
+        return True
+
     async def _restart_due(self) -> None:
         """Restart what a setup had to leave running because a print had started."""
         for service in ("klipper", "moonraker"):
@@ -1200,15 +1352,21 @@ class Driver(BaseDriver):
                 # Asked each time: a print may have started during the one before.
                 if service == "moonraker" and not await self._idle_or_busy():
                     return
+                if service == "klipper" and not await self._remove_setup_leftovers():
+                    return
                 restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
                 if restarted:
                     self._restarts_due.discard(service)
                     # The setup's restarts are done: check the link it made.
                     self._link_due = True
-                    if service == "moonraker" and await self._idle_or_busy():
-                        # Moonraker now lets the touchscreen app be restarted: do
-                        # so, in case a restart of it was refused meanwhile.
-                        await self._restart_touchscreen()
+                    if service == "moonraker":
+                        # Moonraker now lets the touchscreen app be restarted, in
+                        # case a restart of it was refused meanwhile: owed until done.
+                        if await self._idle_or_busy() and await self._restart_touchscreen():
+                            self._reload_owed.discard("touchscreen")
+                        else:
+                            self._reload_owed.add("touchscreen")
+                    await self._save_owed()
 
     async def set_up_printer(self) -> dict[str, Any]:
         """The printer page's "Set up printer" button: set up or repair it now.
@@ -1357,6 +1515,9 @@ class Driver(BaseDriver):
                 return
             outcome = await self._run_setup_command(result_file)
         finally:
+            if outcome is not None and outcome.ok and outcome.touchscreen == "failed":
+                # Saved with the cleanup's other restarts, before the results go.
+                self._reload_owed.add("touchscreen")
             problems = await self._clean_up_setup(
                 list(files),
                 restart_klipper=loaded,
@@ -1374,6 +1535,10 @@ class Driver(BaseDriver):
             return
         record.update(linked=outcome.linked, moonraker_asvc=outcome.asvc,
                       touchscreen=outcome.touchscreen, kept=outcome.kept)
+        if outcome.touchscreen == "failed":
+            # Owed whatever happens next; crossed off below if it gets through.
+            self._reload_owed.add("touchscreen")
+            await self._save_owed()
         if problems:
             record.update(result="failed", error="couldn't clean up after the setup: " + "; ".join(problems))
             return
@@ -1385,9 +1550,11 @@ class Driver(BaseDriver):
                 or not await self._restart_touchscreen()
             ):
                 record.update(result="failed", error=(
-                    "the touchscreen couldn't be restarted; it shows the list after the printer is next switched on"
+                    "the touchscreen couldn't be restarted; it's tried again at the next checks"
                 ))
                 return
+            self._reload_owed.discard("touchscreen")
+            await self._save_owed()
             record["touchscreen"] = "restarted"
         record["result"] = "done"
         if outcome.linked == "present" and reason == REFUSED_REASON:
@@ -1440,6 +1607,19 @@ class Driver(BaseDriver):
         is put off until the printer is idle again. Returns what didn't get through.
         """
         problems = []
+        # Owed before the setup's result files (which say what it changed) go, so a
+        # FilaMan restart before they're done doesn't lose them.
+        wanted = [name for name, due in (("klipper", restart_klipper), ("moonraker", restart_moonraker)) if due]
+        self._restarts_due.update(wanted)
+        try:
+            await self._save_owed(strict=True)
+        except Exception as err:
+            # The result files say what the setup changed: kept, so the next setup
+            # reports it again. The command and script still go.
+            problems.append("couldn't save the restarts owed")
+            logger.warning("QIDI Box printer %s: couldn't save the restarts owed: %s",
+                           self.printer_id, str(err) or type(err).__name__)
+            files = [path for path in files if printer_setup.RESULT_FILE not in path]
         for path in files:
             try:
                 await self._delete(path)
@@ -1449,20 +1629,20 @@ class Driver(BaseDriver):
                                self.printer_id, path, str(err) or type(err).__name__)
         # Klipper unloads the setup command and loads the list the setup may have
         # changed; Moonraker reads moonraker.asvc only when it starts.
-        wanted = [name for name, due in (("klipper", restart_klipper), ("moonraker", restart_moonraker)) if due]
         if wanted and not await self._idle_or_busy():
-            self._restarts_due.update(wanted)
             return problems
         for service in wanted:
             if service == "moonraker" and not await self._idle_or_busy():
-                # A print started during Klipper's restart (or its wait).
-                self._restarts_due.add(service)
+                # A print started during Klipper's restart (or its wait): stays owed.
                 continue
             restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
-            if not restarted and service == "klipper" and self._klipper_state == "busy":
-                self._restarts_due.add(service)
-            elif not restarted:
+            if restarted:
+                self._restarts_due.discard(service)
+                await self._save_owed()  # before the next restart's wait
+            elif not (service == "klipper" and self._klipper_state == "busy"):
+                # Stays owed, and is tried again before the next setup.
                 problems.append(f"{service.capitalize()} didn't restart")
+        await self._save_owed()
         return problems
 
     async def _restart_moonraker(self) -> bool:
@@ -1754,6 +1934,7 @@ class Driver(BaseDriver):
             "sync_filaments": self._sync,
             "last_filament_sync": self._last_sync,
             "filament_reload_pending": self._reload_pending,
+            "restarts_owed": self._owed(),
             # Buttons FilaMan shows on the printer page while the driver runs.
             "sync_actions": [
                 action for action, on in ((SYNC_ACTION, self._sync), (SETUP_ACTION, self._auto_setup))
