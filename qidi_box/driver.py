@@ -28,6 +28,7 @@ from sqlalchemy import select
 
 from .catalog import Catalog, match, parse_printer_list
 from .listcheck import fingerprint, is_stock, probe_slot, refused, sendable
+from . import setup as printer_setup
 from .sync import Owned, plan
 from .usage import Report, UsageTracker, length_to_grams, parse_slot
 
@@ -55,6 +56,14 @@ DEFAULT_FILAMENT_LIST = "filament_custom/filament-0.4.json"
 SYNC_SECONDS = 600.0
 SYNC_RETRY_SECONDS = 60.0
 KLIPPER_READY_SECONDS = 90.0
+# For about 90 seconds after Klipper starts, the Box reads its slots one by one and
+# Klipper runs no commands. A restart asked for then waits its turn while Klipper
+# still reports the old start as ready, and a command sent after it is thrown away
+# by it. So the driver waits (this long at most) for Klipper to take commands
+# before a restart or the setup command, and after a restart takes "ready" only
+# once Klipper has been seen going down, or after RESTART_SEEN_POLLS polls.
+KLIPPER_QUEUE_SECONDS = 150.0
+RESTART_SEEN_POLLS = 8
 # The touchscreen app, which reads the list when it starts. Moonraker may restart it
 # once it is in moonraker.asvc (see the README).
 TOUCHSCREEN_SERVICE = "qidi-client"
@@ -62,13 +71,39 @@ TOUCHSCREEN_SERVICE = "qidi-client"
 STATE_FILE = "filaman-qidi-box.json"
 NOT_LINKED = (
     "the printer isn't using the filament list copy (a firmware update may have "
-    "replaced the link: redo the one-time setup in the README)"
+    "replaced the link: turn on 'Set up and repair the printer automatically', or "
+    "redo the one-time setup in the README)"
 )
 SYNC_ACTION = {
     "action": "sync_filaments_now",
     "label": "Sync filaments now",
     "label_de": "Filamente jetzt abgleichen",
 }
+SETUP_ACTION = {
+    "action": "set_up_printer",
+    "label": "Set up printer",
+    "label_de": "Drucker einrichten",
+}
+# After a setup, an automatic one waits this long (the button doesn't).
+SETUP_RETRY_SECONDS = 6 * 3600.0
+# How long Moonraker may take to come back after a restart.
+MOONRAKER_READY_SECONDS = 60.0
+REFUSED_REASON = "the printer refused an added filament"
+# How long the "Set up printer" button waits before leaving the setup to run on.
+BUTTON_WAIT_SECONDS = 8.0
+# Resends of the setup command: the first gcode after a Klipper restart can be lost.
+SETUP_ATTEMPTS = 3
+
+
+def _error_text(response: Any) -> str:
+    """Moonraker's error message from a failed request, or ""."""
+    try:
+        error = response.json().get("error")
+    except Exception:
+        return ""
+    if isinstance(error, dict):
+        return str(error.get("message") or "")
+    return str(error or "")
 
 
 def _slot_name(slot: int) -> str:
@@ -163,6 +198,16 @@ class Driver(BaseDriver):
         self._next_firmware_check = 0.0
         # Slot commands and the link state they show are handled one at a time.
         self._slot_lock = asyncio.Lock()
+        # Your standing OK to change the printer's files: link the list, add the
+        # touchscreen app to moonraker.asvc (see qidi_box/setup.py).
+        self._auto_setup = config.get("auto_setup", False) is True
+        self._last_setup: dict[str, Any] | None = None
+        self._next_setup = 0.0
+        self._klipper_state = ""
+        # A setup that failed part-way, and restarts it left for after a print.
+        self._setup_incomplete = False
+        self._restarts_due: set[str] = set()
+        self._setup_task: asyncio.Task | None = None
 
     def validate_config(self) -> None:
         if not self._url.startswith(("http://", "https://")):
@@ -177,6 +222,10 @@ class Driver(BaseDriver):
 
     async def stop(self) -> None:
         self._running = False
+        if self._setup_task and not self._setup_task.done():
+            self._setup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._setup_task
         if self._task:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -729,9 +778,11 @@ class Driver(BaseDriver):
         """No print running and Klipper ready, asked of the printer now.
 
         Checked just before anything is written or restarted: the last poll may be
-        seconds old, and the database lookup takes a moment too.
+        seconds old, and the database lookup takes a moment too. Only a job being
+        charged counts from what the driver remembers; the rest is the printer's
+        answer now (a poll taken while Klipper restarted must not count).
         """
-        if not self._idle():
+        if self._tracker.in_job:
             return False
         status = (await self._get("/printer/objects/query?print_stats=state&webhooks=state"))["status"]
         state = str((status.get("print_stats") or {}).get("state") or "")
@@ -790,6 +841,13 @@ class Driver(BaseDriver):
                 state = "linked" if self._list_linked else "not linked" if self._list_linked is False else "unverified"
                 self._link = {**(self._link or {"state": state}), "error": message,
                               "error_at": datetime.now(UTC).isoformat()}
+            try:
+                await self._maybe_set_up()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # recorded in _set_up; anything else is logged here
+                logger.warning("QIDI Box printer %s: printer setup: %s",
+                               self.printer_id, str(err) or type(err).__name__)
             try:
                 return await self._maybe_sync(force)
             except asyncio.CancelledError:
@@ -923,17 +981,26 @@ class Driver(BaseDriver):
         self._link_due = True
         return record
 
-    async def _upload(self, folder: str, name: str, data: dict[str, Any]) -> None:
-        body = json.dumps(data, indent=4, ensure_ascii=False).encode()
+    async def _upload(self, folder: str, name: str, data: dict[str, Any] | str) -> None:
+        if isinstance(data, str):
+            body, kind = data.encode(), "text/plain"
+        else:
+            body, kind = json.dumps(data, indent=4, ensure_ascii=False).encode(), "application/json"
         response = await self._client.post(
             f"{self._url}/server/files/upload",
-            files={"file": (name, body, "application/json")},
+            files={"file": (name, body, kind)},
             data={"root": "config", "path": folder},
         )
         response.raise_for_status()
 
-    async def _restart_klipper(self) -> bool:
-        """Restart Klipper and wait for it to be ready; False if it isn't in time."""
+    async def _restart_klipper(self, stop_on_error: bool = False) -> bool:
+        """Restart Klipper and wait for it to be ready; False if it isn't in time.
+
+        With stop_on_error, a Klipper that comes back in its error state (a config
+        it can't load) is given up on at once; _klipper_state says which it was.
+        """
+        self._klipper_state = ""
+        await self._klipper_takes_commands()
         try:
             response = await self._client.post(f"{self._url}/printer/restart")
             response.raise_for_status()
@@ -944,13 +1011,36 @@ class Driver(BaseDriver):
         # Klipper's restart makes the Box report defaults for a moment.
         self._steppers = []
         self._box_up_since = None
+        went_down = False
+        polls = 0
         deadline = time.monotonic() + KLIPPER_READY_SECONDS
         while time.monotonic() < deadline:
             await asyncio.sleep(2.0)
-            with contextlib.suppress(Exception):
-                if (await self._get("/printer/info")).get("state") == "ready":
-                    return True
+            polls += 1
+            try:
+                self._klipper_state = str((await self._get("/printer/info")).get("state") or "")
+            except Exception:
+                self._klipper_state = ""  # Moonraker can't reach Klipper: it is restarting
+            if self._klipper_state != "ready":
+                went_down = True
+            if self._klipper_state == "ready" and (went_down or polls >= RESTART_SEEN_POLLS):
+                return True
+            if stop_on_error and self._klipper_state == "error":
+                return False
         return False
+
+    async def _klipper_takes_commands(self) -> None:
+        """Wait, up to KLIPPER_QUEUE_SECONDS, until Klipper runs commands again.
+
+        M400 (wait for moves to finish) does nothing on an idle printer; its answer
+        comes once the commands queued before it have run.
+        """
+        with contextlib.suppress(Exception):
+            await self._client.post(
+                self._url + "/printer/gcode/script",
+                json={"script": "M400"},
+                timeout=KLIPPER_QUEUE_SECONDS,
+            )
 
     async def _restart_touchscreen(self) -> bool:
         try:
@@ -967,6 +1057,332 @@ class Driver(BaseDriver):
             )
             return False
         return True
+
+    # ------------------------------------------------------------------ #
+    # Setting up and repairing the printer (only if you turned it on)     #
+    # ------------------------------------------------------------------ #
+
+    async def _maybe_set_up(self) -> None:
+        """Set the printer up, or repair it, when it needs it.
+
+        Needed when the list copy is missing, when the printer refused an added
+        filament, when new firmware hasn't been shown to keep the link, and when the
+        last setup didn't finish. Only with "Set up and repair the printer
+        automatically" on, with the Box settled and no print running, after the link
+        check has had its say. Looked at every SYNC_SECONDS, and run at most every
+        SETUP_RETRY_SECONDS: a printer that refuses filaments for another reason
+        isn't restarted over and over. Restarts a setup put off for a print come first.
+        """
+        if not self._auto_setup or not self._filament_list:
+            return
+        if self._link_due or not self._box_settled() or not self._idle():
+            return
+        if self._restarts_due:
+            if await self._idle_now():
+                await self._restart_due()
+            return
+        if time.monotonic() < self._next_setup:
+            return
+        self._next_setup = time.monotonic() + SYNC_SECONDS
+        if self._list_linked is False:
+            reason = REFUSED_REASON
+        elif self._setup_incomplete:
+            reason = "the last setup didn't finish"
+        elif self._list_linked is not True and self._firmware and self._firmware.get("changed_from") is not None:
+            reason = "the printer's firmware changed"
+        elif await self._read_list() is None:
+            reason = "no filament list copy on the printer"
+        else:
+            return
+        await self._set_up(reason)
+
+    async def _restart_due(self) -> None:
+        """Restart what a setup had to leave running because a print had started."""
+        for service in ("klipper", "moonraker"):
+            if service in self._restarts_due:
+                restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
+                if restarted:
+                    self._restarts_due.discard(service)
+
+    async def set_up_printer(self) -> dict[str, Any]:
+        """The printer page's "Set up printer" button: set up or repair it now.
+
+        FilaMan shows nothing on success, and the message of anything raised. A
+        setup takes a couple of minutes, but FilaMan gives up on a button after 10
+        seconds when another of its workers took the click. So the setup runs as a
+        task of its own: what stops it within BUTTON_WAIT_SECONDS (setting off,
+        printer busy or unsupported) is raised as before; a longer one carries on,
+        and its result is in last_printer_setup.
+        """
+        if not self._auto_setup or not self._filament_list:
+            raise RuntimeError("Turn on 'Set up and repair the printer automatically' in the printer's settings first")
+        if not self._connected:
+            raise RuntimeError("The printer isn't connected")
+        if not self._idle():
+            raise RuntimeError("The printer is busy; try again when it's idle")
+        if self._setup_task and not self._setup_task.done():
+            raise RuntimeError("The printer is already being set up")
+        self._setup_task = asyncio.create_task(self._button_setup())
+        done, _ = await asyncio.wait({self._setup_task}, timeout=BUTTON_WAIT_SECONDS)
+        if not done:
+            return {"result": "running", "detail": "see last_printer_setup"}
+        record = self._setup_task.result()
+        if record.get("result") != "done":
+            raise RuntimeError(f"Printer setup: {record.get('error') or record.get('result')}")
+        return record
+
+    async def _button_setup(self) -> dict[str, Any]:
+        async with self._sync_lock:
+            return await self._set_up("asked for")
+
+    async def _set_up(self, reason: str) -> dict[str, Any]:
+        """Run the setup once; the record says how it went, and is kept for health.
+
+        Slot commands wait meanwhile: Klipper restarts during the setup.
+        """
+        record: dict[str, Any] = {"at": datetime.now(UTC).isoformat(), "reason": reason}
+        self._last_setup = record
+        logger.info("QIDI Box printer %s: setting up the printer (%s)", self.printer_id, reason)
+        try:
+            async with self._slot_lock:
+                await self._run_setup(record, reason)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            record.update(result="failed", error=str(err) or type(err).__name__)
+        result = record.get("result")
+        if result in ("failed", "unsupported"):
+            logger.warning("QIDI Box printer %s: printer setup %s: %s",
+                           self.printer_id, result, record.get("error"))
+        if result == "failed":
+            self._setup_incomplete = True
+        elif result == "done":
+            self._setup_incomplete = False
+        if result != "printer busy":
+            self._next_setup = time.monotonic() + SETUP_RETRY_SECONDS
+        return record
+
+    async def _config_root(self) -> str:
+        roots = await self._get("/server/files/roots")
+        if isinstance(roots, dict):  # some Moonraker versions wrap the list
+            roots = roots.get("roots") or []
+        return next(
+            (str(root.get("path") or "") for root in roots
+             if isinstance(root, dict) and root.get("name") == "config"),
+            "",
+        ).rstrip("/")
+
+    async def _in_the_way(self, files: dict[str, Any]) -> str | None:
+        """The first of the setup's paths that holds a file the setup didn't write."""
+        for path, ours in files.items():
+            text = await self._read_text(path)
+            if text is not None and not ours(text):
+                return path
+        return None
+
+    async def _run_setup(self, record: dict[str, Any], reason: str) -> None:
+        if not await self._idle_now():
+            record["result"] = "printer busy"
+            return
+        config_root = await self._config_root()
+        if not config_root.startswith("/"):
+            record.update(result="unsupported", error="Moonraker doesn't say where the config folder is")
+            return
+        response = await self._client.get(
+            f"{self._url}/server/files/directory?path=config/{printer_setup.MACRO_FOLDER}"
+        )
+        if response.status_code == 404:
+            record.update(result="unsupported", error=(
+                f"the printer's config has no {printer_setup.MACRO_FOLDER} folder "
+                "(is it a QIDI Q2 on stock firmware?)"
+            ))
+            return
+        response.raise_for_status()
+        folder = self._filament_list.rpartition("/")[0]
+        script = f"{folder}/{printer_setup.SCRIPT_FILE}" if folder else printer_setup.SCRIPT_FILE
+        result_file = f"{folder}/{printer_setup.RESULT_FILE}" if folder else printer_setup.RESULT_FILE
+        macro_file = f"{printer_setup.MACRO_FOLDER}/{printer_setup.MACRO_FILE}"
+        try:
+            macro = printer_setup.macro(
+                script=f"{config_root}/{script}",
+                copy=f"{config_root}/{self._filament_list}",
+                result=f"{config_root}/{result_file}",
+                asvc=f"{config_root.rpartition('/')[0]}/moonraker.asvc",
+            )
+        except ValueError as err:
+            record.update(result="unsupported", error=str(err))
+            return
+        # Files of yours at these paths are never written over or deleted; the
+        # setup's own, left by one that was cut off, are.
+        files = {
+            macro_file: printer_setup.written_by_setup,
+            script: printer_setup.written_by_setup,
+            result_file: lambda text: printer_setup.parse_result(text) is not None,
+            f"{result_file}.asvc": lambda text: not text.strip(),
+            f"{result_file}.linked": lambda text: text.strip() in ("", "added", "restored"),
+        }
+        blocking = await self._in_the_way(files)
+        if blocking:
+            record.update(result="unsupported", error=f"a file the setup needs to use is in the way: {blocking}")
+            return
+        outcome = None
+        loaded = False
+        try:
+            await self._delete(result_file)
+            await self._upload(folder, printer_setup.SCRIPT_FILE, printer_setup.SCRIPT)
+            await self._upload(printer_setup.MACRO_FOLDER, printer_setup.MACRO_FILE, macro)
+            # Asked again just before restarting Klipper.
+            if not await self._idle_now():
+                record["result"] = "printer busy"
+                return
+            loaded = True
+            if not await self._restart_klipper(stop_on_error=True):
+                if self._klipper_state == "error":
+                    record.update(result="unsupported", error=(
+                        "Klipper couldn't load the setup command (no gcode_shell_command on this printer?)"
+                    ))
+                else:
+                    record.update(result="failed", error="Klipper didn't come back after loading the setup command")
+                return
+            outcome = await self._run_setup_command(result_file)
+        finally:
+            problems = await self._clean_up_setup(
+                list(files),
+                restart_klipper=loaded,
+                restart_moonraker=outcome is not None and outcome.ok and outcome.asvc == "added",
+            )
+            record["cleaned_up"] = not problems
+            if self._restarts_due:
+                record["restarts_waiting_for_print"] = sorted(self._restarts_due)
+        if outcome is None:
+            if "result" not in record:
+                record.update(result="failed", error="the printer didn't run the setup command")
+            return
+        if not outcome.ok:
+            record.update(result="failed", error=outcome.error)
+            return
+        record.update(linked=outcome.linked, moonraker_asvc=outcome.asvc,
+                      touchscreen=outcome.touchscreen, kept=outcome.kept)
+        if problems:
+            record.update(result="failed", error="couldn't clean up after the setup: " + "; ".join(problems))
+            return
+        if outcome.touchscreen == "failed":
+            # Moonraker may restart it now, if it has been restarted itself.
+            if "moonraker" in self._restarts_due or not await self._restart_touchscreen():
+                record.update(result="failed", error=(
+                    "the touchscreen couldn't be restarted; it shows the list after the printer is next switched on"
+                ))
+                return
+            record["touchscreen"] = "restarted"
+        record["result"] = "done"
+        if outcome.linked == "present" and reason == REFUSED_REASON:
+            # The link was in place, yet the printer refused: ask the printer again
+            # (Klipper has just reloaded the list) rather than take the link as working.
+            self._list_linked = None
+            self._link_due = True
+            self._link = {"at": datetime.now(UTC).isoformat(), "state": "unverified",
+                          "detail": "the setup found the printer's list linked; checking it again"}
+        elif not self._restarts_due:
+            # The link is in place, and Klipper has loaded the list since the cleanup.
+            await self._link_confirmed(
+                "the setup found the printer's list linked" if outcome.linked == "present"
+                else "the setup linked the printer's list"
+            )
+        # Add your filaments the (maybe new) list lacks at the next check.
+        self._next_sync = 0.0
+
+    async def _run_setup_command(self, result_file: str) -> printer_setup.Outcome | None:
+        """Run the setup command, resending it if Klipper dropped it; None if it never ran."""
+        for _attempt in range(SETUP_ATTEMPTS):
+            # Not sent while the Box reads its slots after the restart: it would
+            # only wait, and a request that times out says nothing.
+            await self._klipper_takes_commands()
+            try:
+                response = await self._client.post(
+                    self._url + "/printer/gcode/script",
+                    json={"script": f"RUN_SHELL_COMMAND CMD={printer_setup.MACRO_NAME}"},
+                    timeout=printer_setup.COMMAND_SECONDS + 30.0,
+                )
+                if response.status_code >= 400 and "unknown command" in _error_text(response).lower():
+                    return printer_setup.Outcome(ok=False, error="Klipper doesn't know RUN_SHELL_COMMAND")
+            except httpx.HTTPError:
+                pass  # e.g. timed out waiting: the result file says whether it ran
+            # The command may still be queued behind Klipper's start-up work, or
+            # running: wait for its answer before sending it again.
+            for _check in range(int(printer_setup.RESULT_WAIT_SECONDS // 2)):
+                text = await self._read_text(result_file)
+                if text is not None:
+                    return printer_setup.parse_result(text) or printer_setup.Outcome(
+                        ok=False, error="the setup command's answer couldn't be read"
+                    )
+                await asyncio.sleep(2.0)
+        return None
+
+    async def _clean_up_setup(self, files: list[str], restart_klipper: bool, restart_moonraker: bool) -> list[str]:
+        """Delete the setup's files and have Klipper (and Moonraker) load the result.
+
+        Always runs, even after a failure. A restart a print has started meanwhile
+        is put off until the printer is idle again. Returns what didn't get through.
+        """
+        problems = []
+        for path in files:
+            try:
+                await self._delete(path)
+            except Exception as err:
+                problems.append(f"couldn't delete {path}")
+                logger.warning("QIDI Box printer %s: couldn't delete %s: %s",
+                               self.printer_id, path, str(err) or type(err).__name__)
+        # Klipper unloads the setup command and loads the list the setup may have
+        # changed; Moonraker reads moonraker.asvc only when it starts.
+        wanted = [name for name, due in (("klipper", restart_klipper), ("moonraker", restart_moonraker)) if due]
+        if wanted and not await self._idle_now():
+            self._restarts_due.update(wanted)
+            return problems
+        for service in wanted:
+            restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
+            if not restarted:
+                problems.append(f"{service.capitalize()} didn't restart")
+        return problems
+
+    async def _restart_moonraker(self) -> bool:
+        try:
+            response = await self._client.post(f"{self._url}/server/restart")
+            response.raise_for_status()
+        except Exception as err:
+            logger.warning("QIDI Box printer %s: Moonraker restart failed: %s",
+                           self.printer_id, str(err) or type(err).__name__)
+            return False
+        self._steppers = []
+        self._box_up_since = None
+        deadline = time.monotonic() + MOONRAKER_READY_SECONDS
+        while time.monotonic() < deadline:
+            await asyncio.sleep(2.0)
+            with contextlib.suppress(Exception):
+                if (await self._get("/server/info")).get("klippy_state") == "ready":
+                    return True
+        return False
+
+    async def _delete(self, path: str) -> None:
+        """Delete a config file; one that isn't there counts as deleted."""
+        url = f"{self._url}/server/files/config/{quote(path)}"
+        response = await self._client.delete(url)
+        if response.status_code == 404:
+            return
+        if response.status_code == 400:
+            # Moonraker answers 400 for a file that doesn't exist: make sure that's why.
+            if (await self._client.get(url)).status_code == 404:
+                return
+        response.raise_for_status()
+
+    async def _read_text(self, path: str) -> str | None:
+        """A config file's text; None if it doesn't exist or can't be read."""
+        try:
+            response = await self._client.get(f"{self._url}/server/files/config/{quote(path)}")
+            if response.status_code != 200:
+                return None
+            return response.text
+        except httpx.HTTPError:
+            return None
 
     # ------------------------------------------------------------------ #
     # Charging spools                                                     #
@@ -1066,7 +1482,12 @@ class Driver(BaseDriver):
             "last_filament_sync": self._last_sync,
             "filament_reload_pending": self._reload_pending,
             # Buttons FilaMan shows on the printer page while the driver runs.
-            "sync_actions": [SYNC_ACTION] if self._sync and self._filament_list else [],
+            "sync_actions": [
+                action for action, on in ((SYNC_ACTION, self._sync), (SETUP_ACTION, self._auto_setup))
+                if on and self._filament_list
+            ],
+            "auto_setup": self._auto_setup,
+            "last_printer_setup": self._last_setup,
             "filament_list_link": self._link,
             "firmware": self._firmware,
         }
