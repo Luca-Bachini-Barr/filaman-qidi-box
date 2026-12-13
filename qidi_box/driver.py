@@ -1186,9 +1186,15 @@ class Driver(BaseDriver):
         """Restart what a setup had to leave running because a print had started."""
         for service in ("klipper", "moonraker"):
             if service in self._restarts_due:
+                # Asked each time: a print may have started during the one before.
+                if service == "moonraker" and not await self._idle_now():
+                    return
                 restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
                 if restarted:
                     self._restarts_due.discard(service)
+                    if service == "klipper":
+                        # Klipper has loaded the list the setup linked: check it.
+                        self._link_due = True
 
     async def set_up_printer(self) -> dict[str, Any]:
         """The printer page's "Set up printer" button: set up or repair it now.
@@ -1434,6 +1440,10 @@ class Driver(BaseDriver):
             self._restarts_due.update(wanted)
             return problems
         for service in wanted:
+            if service == "moonraker" and not await self._idle_now():
+                # A print started during Klipper's restart (or its wait).
+                self._restarts_due.add(service)
+                continue
             restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
             if not restarted and service == "klipper" and self._klipper_state == "busy":
                 self._restarts_due.add(service)

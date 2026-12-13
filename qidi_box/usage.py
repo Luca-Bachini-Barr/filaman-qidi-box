@@ -115,7 +115,8 @@ class UsageTracker:
 
         # A finished job's total counts only if it's the job being tracked: after a
         # gap in readings it may be another job's.
-        same_job = not filename or filename == self._filename
+        # A reprint of the same file is told apart by its print time starting again.
+        same_job = (not filename or filename == self._filename) and print_duration >= self._last_duration - 1
         if active or (state in FINAL_STATES and same_job and filament_used >= self._last_used - 500):
             reports += self._apply(filament_used, slot)
             self._last_duration = print_duration

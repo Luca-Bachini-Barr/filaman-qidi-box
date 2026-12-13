@@ -285,3 +285,18 @@ def test_another_jobs_final_total_isnt_charged_to_the_tracked_job():
         ],
     )
     assert totals(reports) == {0: 100}
+
+
+
+def test_a_reprint_of_the_same_file_isnt_charged_to_the_tracked_job():
+    tracker = UsageTracker(1)
+    reports = replay(
+        tracker,
+        [
+            reading("printing", 0, "slot0", duration=0),
+            reading("printing", 100, "slot0", duration=1000),
+            # Readings missed: the same file printed again and finished.
+            reading("complete", 1000, "slot0", duration=200, job="2"),
+        ],
+    )
+    assert totals(reports) == {0: 100}

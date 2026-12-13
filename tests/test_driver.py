@@ -2785,3 +2785,23 @@ def test_setup_doesnt_restart_klipper_for_a_print_started_while_waiting(world, m
     assert setup["result"] == "printer busy"
     assert world.restarted == [] and shell_runs(world) == []
     assert all(path in world.deleted for path in SETUP_FILES)
+
+
+
+def test_moonraker_waits_for_a_print_started_during_the_cleanups_klipper_restart(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    restart = driver._restart_klipper
+    calls = []
+
+    async def print_starts_after_second(*args, **kwargs):
+        ok = await restart(*args, **kwargs)
+        calls.append(ok)
+        if len(calls) == 2:  # the cleanup's restart
+            world.status["print_stats"]["state"] = "printing"
+        return ok
+
+    driver._restart_klipper = print_starts_after_second
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert "moonraker" not in world.restarted
+    assert setup["restarts_waiting_for_print"] == ["moonraker"]
