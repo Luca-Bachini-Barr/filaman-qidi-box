@@ -1527,8 +1527,10 @@ class Driver(BaseDriver):
                 # follows it to this slot.
                 if current in ours:
                     location = await store.slot_location(slot, _slot_index(slot), name)
-                    if current != location:
-                        await store.move(spool_id, location, f"Moved to {name}", expected=current)
+                    if current != location and not await store.move(
+                        spool_id, location, f"Moved to {name}", expected=current
+                    ):
+                        raise RuntimeError("moved while changing slot, will retry")
                 return
             if spool_id in unfinished and current not in ours and current != await store.original(spool_id):
                 # Its move was done (only the marking failed), and you've moved it

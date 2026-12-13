@@ -2664,3 +2664,24 @@ def test_a_spool_moved_while_being_put_in_is_retried_from_where_it_is(world):
     run(driver._reconcile_locations())
     assert store.spool_at[7] == 900 and store.originals == {7: SHELF}
     assert driver.health()["last_location_error"] is None
+
+
+def test_a_spool_moved_while_changing_slot_is_retried(world):
+    driver, store = tracking(world)
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    store.slot_ids[2] = 902
+    real = store.spool_location
+
+    async def read_then_moved(spool_id):
+        answer = await real(spool_id)
+        store.spool_at[spool_id] = 902  # another slot's location, meanwhile
+        return answer
+
+    store.spool_location = read_then_moved
+    driver._assigned = {1: 7}
+    run(driver._reconcile_locations())
+    assert "will retry" in driver.health()["last_location_error"]
+    store.spool_location = real
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == 901 and driver.health()["last_location_error"] is None
