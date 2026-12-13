@@ -2178,3 +2178,187 @@ def test_the_setup_command_waits_for_klipper_to_take_commands(world, monkeypatch
     run(driver._sync_safely())
     # Before each restart (2) and before the command (1).
     assert world.m400 == 3
+
+
+# ---------------------------------------------------------------------- #
+# Spool locations                                                         #
+# ---------------------------------------------------------------------- #
+
+
+class FakeLocations:
+    """FilaMan's locations and spools, as far as the location tracking sees them."""
+
+    def __init__(self, spools):
+        self.spool_at = dict(spools)  # spool id -> location id (None: no location)
+        self.slot_ids = {}  # slot -> location id
+        self.names = {}
+        self.originals = {}
+        self.moves = []
+        self.fail = None
+        self.changed = False
+
+    async def printer_name(self):
+        return "Q2"
+
+    async def our_location_ids(self):
+        return set(self.slot_ids.values())
+
+    async def slot_location(self, slot, slot_index, name):
+        if self.fail:
+            raise OSError(self.fail)
+        if slot not in self.slot_ids:
+            self.slot_ids[slot] = 900 + slot
+        self.names[self.slot_ids[slot]] = name
+        return self.slot_ids[slot]
+
+    async def spool_location(self, spool_id):
+        return (spool_id in self.spool_at, self.spool_at.get(spool_id))
+
+    async def move(self, spool_id, location_id, note):
+        if self.spool_at.get(spool_id) != location_id:
+            self.spool_at[spool_id] = location_id
+            self.moves.append((spool_id, location_id, note))
+            self.changed = True
+        return True
+
+    async def placed_spools(self):
+        return set(self.originals)
+
+    async def original(self, spool_id):
+        return self.originals.get(spool_id)
+
+    async def set_original(self, spool_id, location_id):
+        self.originals[spool_id] = location_id
+
+    async def forget_original(self, spool_id):
+        self.originals.pop(spool_id, None)
+
+
+SHELF = 5
+
+
+def tracking(world, spools=None, **config):
+    driver = world.driver(track_locations=True, **config)
+    driver._locations = FakeLocations(spools or {7: SHELF, 8: None, 9: 6})
+    return driver, driver._locations
+
+
+def test_locations_are_left_alone_by_default(world):
+    driver = world.driver()
+    driver._locations = store = FakeLocations({7: SHELF})
+    driver._assigned = {1: 7}
+    run(driver._reconcile_locations())
+    assert store.moves == [] and driver.health()["track_locations"] is False
+
+
+def test_turning_it_off_puts_the_spools_back_once(world):
+    driver, store = tracking(world)
+    driver._assigned = {0: 7, 1: 9}
+    run(driver._reconcile_locations())
+    store.spool_at[9] = 42  # moved by hand meanwhile: stays
+    off = world.driver(track_locations=False)
+    off._locations = store
+    off._assigned = {0: 7, 1: 9}
+    run(off._reconcile_locations())
+    assert store.spool_at == {7: SHELF, 8: None, 9: 42} and store.originals == {}
+    moves = len(store.moves)
+    run(off._reconcile_locations())
+    assert len(store.moves) == moves
+
+
+def test_a_spool_put_in_a_slot_moves_to_its_location_and_back(world):
+    driver, store = tracking(world)
+    run(driver._poll())
+    run(driver.send_filament_to_tray(0, 1, {"color": "68724D"}, spool_id=7))
+    assert store.moves == [(7, 901, "Put in Q2 - Box 1 Slot B")]
+    assert store.names[901] == "Q2 - Box 1 Slot B" and store.originals == {7: SHELF}
+    assert {"event": "spools_changed"} in module.event_bus.events
+    # The slot is emptied and the spool released: back on its shelf.
+    driver._release(1)
+    run(driver._reconcile_locations())
+    assert store.moves[-1] == (7, SHELF, "Taken out of Q2") and store.originals == {}
+
+
+def test_a_spool_with_no_location_goes_back_to_none(world):
+    driver, store = tracking(world)
+    driver._assigned = {2: 8}
+    run(driver._reconcile_locations())
+    assert store.spool_at[8] == 902
+    driver._assigned = {}
+    run(driver._reconcile_locations())
+    assert store.spool_at[8] is None
+
+
+def test_a_spool_you_moved_while_in_the_box_stays_where_you_put_it(world):
+    driver, store = tracking(world)
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    store.spool_at[7] = 42  # you scanned it onto the dryer
+    driver._assigned = {}
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == 42 and store.originals == {}
+
+
+def test_a_spool_moved_to_another_slot_follows_it(world):
+    driver, store = tracking(world)
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    driver._assigned = {3: 7}
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == 903 and store.moves[-1][2] == "Moved to Q2 - Box 1 Slot D"
+    # Where it was before the Box is still remembered, not the other slot.
+    assert store.originals == {7: SHELF}
+    driver._assigned = {}
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == SHELF
+
+
+def test_after_a_restart_nothing_already_in_the_box_is_moved(world):
+    driver, store = tracking(world)
+    driver._assigned = {0: 7, 1: 9}
+    run(driver._reconcile_locations())
+    store.spool_at[9] = 42  # moved by hand while FilaMan was down
+    moves = len(store.moves)
+    restarted, _ = tracking(world)
+    restarted._locations = store
+    restarted._assigned = {0: 7, 1: 9}
+    run(restarted._reconcile_locations())
+    assert len(store.moves) == moves and store.spool_at[9] == 42
+
+
+def test_a_spool_released_while_filaman_was_down_goes_back(world):
+    driver, store = tracking(world)
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    restarted, _ = tracking(world)
+    restarted._locations = store
+    restarted._assigned = {}
+    run(restarted._reconcile_locations())
+    assert store.spool_at[7] == SHELF and store.originals == {}
+
+
+def test_a_spool_already_in_another_slots_location_isnt_remembered_as_its_home(world):
+    driver, store = tracking(world)
+    store.slot_ids[2] = 902
+    store.spool_at[7] = 902  # left there from before, not placed by the driver
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    assert store.originals == {7: None}
+
+
+def test_a_failed_move_is_retried_at_the_next_poll(world):
+    driver, store = tracking(world)
+    store.fail = "database is locked"
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    assert driver.health()["last_location_error"] == "database is locked"
+    store.fail = None
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == 900 and driver.health()["last_location_error"] is None
+
+
+def test_unknown_spools_are_skipped(world):
+    driver, store = tracking(world, spools={})
+    driver._assigned = {0: 77}
+    run(driver._reconcile_locations())
+    assert store.moves == [] and store.originals == {}

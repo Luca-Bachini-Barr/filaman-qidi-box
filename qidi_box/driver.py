@@ -29,6 +29,7 @@ from sqlalchemy import select
 from .catalog import Catalog, match, parse_printer_list
 from .listcheck import fingerprint, is_stock, probe_slot, refused, sendable
 from . import setup as printer_setup
+from .locations import DbLocations
 from .sync import Owned, plan
 from .usage import Report, UsageTracker, length_to_grams, parse_slot
 
@@ -208,6 +209,14 @@ class Driver(BaseDriver):
         self._setup_incomplete = False
         self._restarts_due: set[str] = set()
         self._setup_task: asyncio.Task | None = None
+        # Spools follow their slot into a location of its own, and back out.
+        self._track_locations = config.get("track_locations", False) is True
+        self._locations = DbLocations(printer_id)
+        # The assignments the locations were last brought in line with; None until
+        # the first time after the driver starts.
+        self._located: dict[int, int] | None = None
+        self._location_lock = asyncio.Lock()
+        self._last_location_error: str | None = None
 
     def validate_config(self) -> None:
         if not self._url.startswith(("http://", "https://")):
@@ -256,6 +265,7 @@ class Driver(BaseDriver):
             if self._connected:
                 with contextlib.suppress(Exception):  # reported in _sync_safely
                     await self._sync_safely()
+            await self._reconcile_locations()
             printing = self._tracker.in_job
             await asyncio.sleep(PRINT_POLL_SECONDS if printing else IDLE_POLL_SECONDS)
 
@@ -492,6 +502,7 @@ class Driver(BaseDriver):
             tray_color=filament["color"],
         )
         self._emit_slots(self._slots)
+        await self._reconcile_locations()
         await self._update_printer_slot(slot, spool_id, filament["color"])
 
     async def _update_printer_slot(self, slot: int, spool_id: int, color: str) -> None:
@@ -1385,6 +1396,79 @@ class Driver(BaseDriver):
             return None
 
     # ------------------------------------------------------------------ #
+    # Spool locations (only if you turned it on)                          #
+    # ------------------------------------------------------------------ #
+
+    async def _reconcile_locations(self) -> None:
+        """Move spools that went into a slot to its location, and back when they leave.
+
+        Only a change of assignment moves anything, so a spool you move yourself
+        while it's in the Box stays where you put it. A spool goes back to where it
+        was before only if it's still in a slot's location. Run after each poll and
+        each assignment; a failure is logged and tried again at the next poll.
+        With the setting off, spools left in slots' locations are moved back once.
+        """
+        # Turned off: once after the driver starts, the spools it put in slots go
+        # back to where they were (nothing, if there are none).
+        if not self._track_locations and self._located is not None:
+            return
+        if self._track_locations and dict(self._assigned) == self._located:
+            return
+        async with self._location_lock:
+            desired = dict(self._assigned) if self._track_locations else {}
+            if desired == self._located:
+                return
+            try:
+                await self._move_locations(desired, self._located)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                message = str(err) or type(err).__name__
+                if message != self._last_location_error:
+                    logger.warning("QIDI Box printer %s: spool locations: %s", self.printer_id, message)
+                self._last_location_error = message
+                return
+            self._located = desired
+            self._last_location_error = None
+            if self._locations.changed:
+                self._locations.changed = False
+                await event_bus.publish({"event": "spools_changed"})
+                await event_bus.publish({"event": "locations_changed"})
+
+    async def _move_locations(self, desired: dict[int, int], before: dict[int, int] | None) -> None:
+        store = self._locations
+        placed = await store.placed_spools()
+        if not desired and not placed:
+            return
+        ours = await store.our_location_ids()
+        printer = await store.printer_name()
+        # Out of the Box: back to where it was, unless you've moved it since.
+        for spool_id in sorted(placed - set(desired.values())):
+            exists, current = await store.spool_location(spool_id)
+            if exists and current in ours:
+                await store.move(spool_id, await store.original(spool_id), f"Taken out of {printer}")
+            await store.forget_original(spool_id)
+        previous_slot = {spool: slot for slot, spool in (before or {}).items()}
+        for slot, spool_id in sorted(desired.items()):
+            name = f"{printer} - {_slot_name(slot)}"
+            exists, current = await store.spool_location(spool_id)
+            if not exists:
+                continue
+            if spool_id in placed:
+                # Already in the Box. Moved only when it changed slot while the
+                # driver ran: after a restart, where you put it stands.
+                if before is None or previous_slot.get(spool_id) in (slot, None):
+                    continue
+                if current in ours:
+                    location = await store.slot_location(slot, _slot_index(slot), name)
+                    await store.move(spool_id, location, f"Moved to {name}")
+                continue
+            location = await store.slot_location(slot, _slot_index(slot), name)
+            # A slot's own location is never "where it was before".
+            await store.set_original(spool_id, current if current not in ours else None)
+            await store.move(spool_id, location, f"Put in {name}")
+
+    # ------------------------------------------------------------------ #
     # Charging spools                                                     #
     # ------------------------------------------------------------------ #
 
@@ -1487,6 +1571,8 @@ class Driver(BaseDriver):
                 if on and self._filament_list
             ],
             "auto_setup": self._auto_setup,
+            "track_locations": self._track_locations,
+            "last_location_error": self._last_location_error,
             "last_printer_setup": self._last_setup,
             "filament_list_link": self._link,
             "firmware": self._firmware,

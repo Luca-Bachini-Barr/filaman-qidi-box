@@ -3,7 +3,7 @@
   "name": "QIDI Box",
   "driver_key": "qidi_box",
   "plugin_type": "driver",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Tracks filament per QIDI Box slot on Moonraker printers such as the Q2. Charges each spool for what its slot used, sets a slot's colour and filament on the printer when you assign a spool, and can add the filaments you have spools of to the printer's filament list, setting the printer up for that itself if you let it.",
   "author": "Luca-Bachini-Barr",
   "homepage": "https://github.com/Luca-Bachini-Barr/filaman-qidi-box",
@@ -43,6 +43,12 @@
         "type": "boolean",
         "title": "Set up and repair the printer automatically",
         "description": "Lets the plugin change files on the printer: it links the touchscreen's filament list to the copy above and lets Moonraker restart the touchscreen, by running a one-off command through Klipper that it deletes again. Done when the copy is missing or a firmware update undid the link, only while no print is running, and from the Set up printer button. QIDI Q2 on stock firmware only.",
+        "default": false
+      },
+      "track_locations": {
+        "type": "boolean",
+        "title": "Move spools to their Box slot's location",
+        "description": "When a spool goes into a Box slot, move it to a FilaMan location for that slot (made as needed, e.g. 'Q2 - Box 1 Slot B'), and back to where it was when it comes out. A spool you move yourself while it's in the Box stays where you put it. Turning this off puts the spools it moved back.",
         "default": false
       }
     },

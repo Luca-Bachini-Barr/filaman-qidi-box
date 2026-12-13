@@ -120,6 +120,16 @@ cp -p /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json \
 
 Then run the setup above. Filaments you added by hand and have no spool of aren't added back. Without the `moonraker.asvc` line, the new filaments still work at once, but the touchscreen shows them only after the printer is next switched on.
 
+### Spool locations
+
+With **Move spools to their Box slot's location** turned on (off by default), a spool assigned to a slot moves to a FilaMan location for that slot, named after the printer and slot (e.g. `Q2 - Box 1 Slot B`, tag `qidibox-p2-0-1`). The location is made the first time a spool goes into that slot. When the spool comes out (its slot is emptied and the spool released, or another spool takes the slot), it goes back to where it was before, and both moves appear in the spool's history. It moves with its spool if you assign it to another slot.
+
+- **Only changes move spools.** A spool you move yourself while it's in the Box (for example by scanning it onto a dryer) stays where you put it, and isn't moved back when it comes out. After FilaMan restarts, spools already in the Box are left where they are.
+- **Where it was** is kept with the spool (a printer parameter), so it survives restarts. A spool that came out while FilaMan was stopped goes back when the driver starts.
+- **Turning the setting off** moves the spools it had put in slots back, once, the next time the driver starts.
+
+Problems show as `last_location_error` in the Debug Console, and are retried at the next poll.
+
 ## Install
 
 1. Run `./build.sh`, or download a release zip.
