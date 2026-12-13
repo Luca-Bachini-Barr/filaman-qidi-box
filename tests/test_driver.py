@@ -80,6 +80,8 @@ class FakeSession:
         return False
 
     async def execute(self, query):
+        if self.world.fail_lookup and len(query.columns) != 2:
+            raise RuntimeError("database busy")
         if len(query.columns) == 2:
             return FakeResult(list(self.world.assignments.items()))
         return FakeResult(self.world.next_spool)
@@ -90,6 +92,7 @@ class World:
 
     def __init__(self, monkeypatch):
         self.assignments = {}
+        self.fail_lookup = False
         self.next_spool = 7
         self.spool = SimpleNamespace(id=7, filament=FILAMENT)
         self.recorded = []
@@ -136,6 +139,8 @@ class World:
         self.m400 = 0
         self.fail_delete = set()
         self.roots_wrapped = False
+        self.read_errors = set()  # config paths whose read fails (HTTP 500)
+        self.spools_charged = []
         monkeypatch.setattr(module, "async_session_maker", lambda: FakeSession(self))
         world = self
 
@@ -143,7 +148,8 @@ class World:
             def __init__(self, _db):
                 pass
 
-            async def get_spool(self, _spool_id):
+            async def get_spool(self, spool_id):
+                world.spools_charged.append(spool_id)
                 return world.spool
 
             async def record_consumption(self, **kwargs):
@@ -210,6 +216,8 @@ class World:
                 if url.endswith("filaman-setup.txt") and world.late_reads:
                     world.late_reads -= 1
                     return Response(None, status_code=404)
+                if "/server/files/config/" in url and url.split("/server/files/config/", 1)[1] in world.read_errors:
+                    return Response(None, status_code=500)
                 if "/server/files/config/" in url and url.split("/server/files/config/", 1)[1] in world.texts:
                     return Response(None, text=world.texts[url.split("/server/files/config/", 1)[1]])
                 if "/server/files/config/" in url and isinstance(
@@ -432,6 +440,20 @@ def test_spool_is_released_only_after_staying_empty(world, monkeypatch):
     assert world.events[-1]["slots"][1]["spool_id"] is None
 
 
+def test_a_box_outage_doesnt_count_toward_releasing_a_spool(world, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    driver = world.driver()
+    driver._assigned = {1: 9}
+    run(driver._poll())  # slot 1 seen empty
+    world.status = status(box=False)
+    clock[0] += module.RELEASE_AFTER_SECONDS
+    run(driver._poll())
+    world.status = status()
+    run(driver._poll())  # empty again straight after the Box is back
+    assert driver._assigned == {1: 9}
+
+
 def test_spool_is_not_released_during_a_print(world, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
@@ -503,6 +525,56 @@ def test_failed_report_is_retried_with_the_same_key(world):
     run(driver._poll())
     assert [r["source_event_key"] for r in world.recorded] == [key]
     assert driver.health()["reports_waiting"] == 0
+
+
+def test_a_retried_charge_goes_to_the_spool_that_was_used(world):
+    world.assignments = {0: 7}
+    driver = world.driver()
+    world.status = status("printing", 0, "slot0")
+    run(driver._poll())
+    world.fail_record = True
+    world.status = status("complete", 100, "slot0")
+    run(driver._poll())
+    # Another spool goes into the slot before the retry.
+    world.assignments = {0: 8}
+    world.next_spool = 8
+    world.fail_record = False
+    world.status = status(name="")
+    run(driver._poll())
+    assert world.spools_charged[-1] == 7 and len(world.recorded) == 1
+
+
+def test_a_charge_whose_spool_lookup_failed_isnt_put_on_a_later_spool(world):
+    world.assignments = {0: 7}
+    driver = world.driver()
+    world.status = status("printing", 0, "slot0")
+    run(driver._poll())
+    driver._assigned = {0: 7}
+    world.fail_lookup = True
+    world.status = status("complete", 100, "slot0")
+    run(driver._poll())
+    assert driver.health()["reports_waiting"] == 1
+    # Another spool goes into the slot before the retry.
+    world.fail_lookup = False
+    world.assignments = {0: 8}
+    world.next_spool = 8
+    driver._assigned = {0: 8}
+    world.status = status(name="")
+    run(driver._poll())
+    assert world.spools_charged[-1] == 7 and len(world.recorded) == 1
+
+
+def test_a_failed_spool_lookup_keeps_the_spool_from_before_it(world):
+    driver = world.driver()
+    driver._assigned = {0: 7}
+
+    async def reassigned_while_looking(slot):
+        driver._assigned[slot] = 8  # changed on the spool page meanwhile
+        raise RuntimeError("database busy")
+
+    driver._slot_spool = reassigned_while_looking
+    run(driver._send_reports([module.Report(0, 100.0, "k", "a.gcode")]))
+    assert driver._retry[0].spool_id == 7
 
 
 def test_load_assignments(world):
@@ -1016,6 +1088,25 @@ def test_assigning_a_spool_sets_the_slot_on_the_printer(world):
     }
 
 
+def test_an_assignment_that_waited_for_a_setup_checks_for_a_print_again(world):
+    driver = world.driver()
+    run(driver._poll())
+
+    async def go():
+        await driver._slot_lock.acquire()  # a setup is running
+        task = asyncio.create_task(
+            driver.send_filament_to_tray(0, 1, {"material_type": "PLA", "color": "68724d"}, spool_id=7))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        world.status = status(state="printing", used=1.0, loaded="slot0")  # started meanwhile
+        driver._slot_lock.release()
+        await task
+
+    run(go())
+    assert not any(s.startswith("UPDATE_FILAMENT_INFORMATION") for s in world.scripts)
+    assert driver.health()["last_printer_update"]["skipped"] == "printing"
+
+
 def _printer_entry(vendor, kind):
     return {"type": kind, "filament_vendor": vendor, "filament_id": "QFX00"}
 
@@ -1320,6 +1411,24 @@ def test_klipper_restart_waits_if_a_print_starts_after_the_write(world, monkeypa
             world.status = status(state="printing", used=1.0, loaded="slot0")
 
     driver._upload = print_starts
+    run(driver._maybe_sync())
+    assert world.restarted == []  # neither Klipper nor the touchscreen
+    sync = driver.health()["last_filament_sync"]
+    assert sync["result"] == "written, restarts wait for the print"
+    assert driver.health()["filament_reload_pending"] is True
+
+
+def test_no_klipper_restart_if_a_print_starts_while_waiting_for_klipper(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    run(driver._poll())
+    wait = driver._klipper_takes_commands
+
+    async def print_starts():
+        await wait()
+        # Started from the touchscreen while Klipper was still busy.
+        world.status = status(state="printing", used=1.0, loaded="slot0")
+
+    driver._klipper_takes_commands = print_starts
     run(driver._maybe_sync())
     assert "klipper" not in world.restarted
     sync = driver.health()["last_filament_sync"]
@@ -2214,7 +2323,8 @@ def test_restarts_wait_for_a_print_that_started_during_the_setup(world, monkeypa
     world.status["print_stats"]["state"] = "complete"
     run(driver._poll())
     run(driver._sync_safely())
-    assert world.restarted == ["klipper", "klipper", "moonraker"]
+    # Moonraker now allows the touchscreen app's restart, so it follows.
+    assert world.restarted == ["klipper", "klipper", "moonraker", "qidi-client"]
     assert driver._restarts_due == set()
 
 
@@ -2392,7 +2502,7 @@ SHELF = 5
 
 def tracking(world, spools=None, **config):
     driver = world.driver(track_locations=True, **config)
-    driver._locations = FakeLocations(spools or {7: SHELF, 8: None, 9: 6})
+    driver._locations = FakeLocations({7: SHELF, 8: None, 9: 6} if spools is None else spools)
     return driver, driver._locations
 
 
@@ -2685,3 +2795,69 @@ def test_a_spool_moved_while_changing_slot_is_retried(world):
     store.spool_location = real
     run(driver._reconcile_locations())
     assert store.spool_at[7] == 901 and driver.health()["last_location_error"] is None
+
+
+
+def test_a_setup_file_that_cant_be_read_isnt_taken_for_missing(world, monkeypatch, clock):
+    world.read_errors.add("klipper-macros-qd/zz_filaman_setup.cfg")
+    driver = setting_up(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] != "done"
+    assert "klipper-macros-qd/zz_filaman_setup.cfg" not in world.uploads
+    assert world.deleted == [] and world.restarted == [] and shell_runs(world) == []
+
+
+def test_setup_doesnt_restart_klipper_for_a_print_started_while_waiting(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    wait = driver._klipper_takes_commands
+
+    async def print_starts():
+        await wait()
+        world.status["print_stats"]["state"] = "printing"
+
+    driver._klipper_takes_commands = print_starts
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert setup["result"] == "printer busy"
+    assert world.restarted == [] and shell_runs(world) == []
+    assert all(path in world.deleted for path in SETUP_FILES)
+
+
+
+def test_moonraker_waits_for_a_print_started_during_the_cleanups_klipper_restart(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    restart = driver._restart_klipper
+    calls = []
+
+    async def print_starts_after_second(*args, **kwargs):
+        ok = await restart(*args, **kwargs)
+        calls.append(ok)
+        if len(calls) == 2:  # the cleanup's restart
+            world.status["print_stats"]["state"] = "printing"
+        return ok
+
+    driver._restart_klipper = print_starts_after_second
+    run(driver._sync_safely())
+    setup = driver.health()["last_printer_setup"]
+    assert "moonraker" not in world.restarted
+    assert setup["restarts_waiting_for_print"] == ["moonraker"]
+
+
+
+def test_restarts_are_kept_when_the_printer_doesnt_answer_during_the_cleanup(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    idle_now = driver._idle_now
+    shell_ran = []
+    world.on_shell = lambda: shell_ran.append(True)
+
+    async def flaky():
+        if shell_ran:
+            raise OSError("printer didn't answer")
+        return await idle_now()
+
+    driver._idle_now = flaky
+    with contextlib.suppress(OSError):  # the sync after the setup can't ask either
+        run(driver._sync_safely())
+    assert "moonraker" not in world.restarted
+    assert {"klipper", "moonraker"} <= driver._restarts_due

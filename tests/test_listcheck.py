@@ -10,6 +10,8 @@ SCRIPT = "UPDATE_FILAMENT_INFORMATION SLOT=1 COLOR='047FD5' VENDOR='Elegoo' FILA
 def test_is_stock():
     assert is_stock("QIDI", "PLA Basic") and is_stock("Generic", "PLA") and is_stock("Bambu", "petg")
     assert not is_stock("Elegoo", "PETG") and not is_stock("Bambu", "PLA Silk+")
+    # "+" makes it another filament: an added "PLA+" isn't the stock "PLA".
+    assert not is_stock("Bambu", "PLA+")
 
 
 def test_refused_reads_the_answer_after_the_command():

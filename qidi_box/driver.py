@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import re
@@ -272,6 +273,7 @@ class Driver(BaseDriver):
                 self._last_error = message
                 self._steppers = []
                 self._box_up_since = None
+                self._empty_since.clear()
             if self._connected:
                 with contextlib.suppress(Exception):  # reported in _sync_safely
                     await self._sync_safely()
@@ -331,6 +333,7 @@ class Driver(BaseDriver):
             await self._update_slots(status)
         else:
             self._box_up_since = None
+            self._empty_since.clear()
 
     async def _update_slots(self, status: dict[str, Any]) -> None:
         now = time.monotonic()
@@ -570,6 +573,13 @@ class Driver(BaseDriver):
             # One slot command and its link-state update at a time, so results are
             # applied in the order the printer answered them.
             async with self._slot_lock:
+                # A setup may have held the lock for minutes: ask again.
+                if self._tracker.in_job or not await self._idle_now():
+                    result["skipped"] = "printing"
+                    return
+                if self._assigned.get(slot) != spool_id:
+                    result["skipped"] = "slot reassigned"
+                    return
                 await self._send_assignment(result, slot, color, vendor, name, manufacturer, filament, catalog)
         except Exception as err:  # the assignment itself already succeeded
             result["error"] = str(err) or type(err).__name__
@@ -604,6 +614,12 @@ class Driver(BaseDriver):
         elif accepted and catalog is not None and not is_stock(vendor, name):
             await self._link_confirmed(f"the printer accepted {vendor} {name}")
         result["ok"] = True
+        if accepted is None:
+            # Sent, but the printer's answer couldn't be read.
+            result["unverified"] = True
+            logger.info("Sent %s %s #%s for %s; the printer's answer couldn't be read",
+                        vendor, name, color.upper(), _slot_name(slot))
+            return
         logger.info("Set %s on the printer to %s %s #%s", _slot_name(slot), vendor, name, color.upper())
 
     async def _set_slot(self, slot: int, color: str, vendor: str, name: str) -> bool | None:
@@ -810,6 +826,17 @@ class Driver(BaseDriver):
         klipper = (status.get("webhooks") or {}).get("state", "ready")
         return state not in ("printing", "paused") and klipper == "ready" and not self._tracker.in_job
 
+    async def _idle_or_busy(self) -> bool:
+        """_idle_now, with a printer that doesn't answer taken as busy.
+
+        For restarts that can wait: one put off is kept and tried again, while a
+        failed check would otherwise lose it.
+        """
+        try:
+            return await self._idle_now()
+        except Exception:
+            return False
+
     async def _owned_filaments(self) -> list[Owned]:
         """The filaments you have a spool of that isn't archived."""
         from app.models.filament import Filament
@@ -1013,6 +1040,11 @@ class Driver(BaseDriver):
             self._next_sync = time.monotonic() + SYNC_SECONDS
             return record
         record["result"] = "added" if result.added else "reloading"
+        if not await self._idle_now():
+            record["result"] = "written, restarts wait for the print"
+            record["touchscreen_restarted"] = False
+            record["klipper_restarted"] = False
+            return record
         # The touchscreen first: if FilaMan stops while Klipper restarts, the
         # touchscreen has still loaded the new list. It copes with Klipper restarting.
         record["touchscreen_restarted"] = await self._restart_touchscreen()
@@ -1024,7 +1056,10 @@ class Driver(BaseDriver):
             return record
         record["klipper_restarted"] = await self._restart_klipper()
         if not record["klipper_restarted"]:
-            record["result"] = "written, Klipper restart failed, will retry"
+            record["result"] = (
+                "written, Klipper restart waits for the print" if self._klipper_state == "busy"
+                else "written, Klipper restart failed, will retry"
+            )
             return record
         self._reload_pending = False
         self._next_sync = time.monotonic() + SYNC_SECONDS
@@ -1052,6 +1087,16 @@ class Driver(BaseDriver):
         """
         self._klipper_state = ""
         await self._klipper_takes_commands()
+        # The wait above can be minutes long: a print may have started meanwhile,
+        # and a restart would end it.
+        try:
+            idle = await self._idle_now()
+        except Exception:
+            idle = False
+        if not idle:
+            self._klipper_state = "busy"
+            logger.info("QIDI Box printer %s: Klipper restart put off, the printer is busy", self.printer_id)
+            return False
         try:
             response = await self._client.post(f"{self._url}/printer/restart")
             response.raise_for_status()
@@ -1062,6 +1107,7 @@ class Driver(BaseDriver):
         # Klipper's restart makes the Box report defaults for a moment.
         self._steppers = []
         self._box_up_since = None
+        self._empty_since.clear()
         went_down = False
         polls = 0
         deadline = time.monotonic() + KLIPPER_READY_SECONDS
@@ -1151,9 +1197,18 @@ class Driver(BaseDriver):
         """Restart what a setup had to leave running because a print had started."""
         for service in ("klipper", "moonraker"):
             if service in self._restarts_due:
+                # Asked each time: a print may have started during the one before.
+                if service == "moonraker" and not await self._idle_or_busy():
+                    return
                 restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
                 if restarted:
                     self._restarts_due.discard(service)
+                    # The setup's restarts are done: check the link it made.
+                    self._link_due = True
+                    if service == "moonraker" and await self._idle_or_busy():
+                        # Moonraker now lets the touchscreen app be restarted: do
+                        # so, in case a restart of it was refused meanwhile.
+                        await self._restart_touchscreen()
 
     async def set_up_printer(self) -> dict[str, Any]:
         """The printer page's "Set up printer" button: set up or repair it now.
@@ -1227,7 +1282,7 @@ class Driver(BaseDriver):
     async def _in_the_way(self, files: dict[str, Any]) -> str | None:
         """The first of the setup's paths that holds a file the setup didn't write."""
         for path, ours in files.items():
-            text = await self._read_text(path)
+            text = await self._read_text(path, strict=True)
             if text is not None and not ours(text):
                 return path
         return None
@@ -1289,6 +1344,10 @@ class Driver(BaseDriver):
                 return
             loaded = True
             if not await self._restart_klipper(stop_on_error=True):
+                if self._klipper_state == "busy":
+                    loaded = False  # nothing was loaded: nothing to unload
+                    record["result"] = "printer busy"
+                    return
                 if self._klipper_state == "error":
                     record.update(result="unsupported", error=(
                         "Klipper couldn't load the setup command (no gcode_shell_command on this printer?)"
@@ -1320,7 +1379,11 @@ class Driver(BaseDriver):
             return
         if outcome.touchscreen == "failed":
             # Moonraker may restart it now, if it has been restarted itself.
-            if "moonraker" in self._restarts_due or not await self._restart_touchscreen():
+            if (
+                "moonraker" in self._restarts_due
+                or not await self._idle_now()
+                or not await self._restart_touchscreen()
+            ):
                 record.update(result="failed", error=(
                     "the touchscreen couldn't be restarted; it shows the list after the printer is next switched on"
                 ))
@@ -1387,12 +1450,18 @@ class Driver(BaseDriver):
         # Klipper unloads the setup command and loads the list the setup may have
         # changed; Moonraker reads moonraker.asvc only when it starts.
         wanted = [name for name, due in (("klipper", restart_klipper), ("moonraker", restart_moonraker)) if due]
-        if wanted and not await self._idle_now():
+        if wanted and not await self._idle_or_busy():
             self._restarts_due.update(wanted)
             return problems
         for service in wanted:
+            if service == "moonraker" and not await self._idle_or_busy():
+                # A print started during Klipper's restart (or its wait).
+                self._restarts_due.add(service)
+                continue
             restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
-            if not restarted:
+            if not restarted and service == "klipper" and self._klipper_state == "busy":
+                self._restarts_due.add(service)
+            elif not restarted:
                 problems.append(f"{service.capitalize()} didn't restart")
         return problems
 
@@ -1406,6 +1475,7 @@ class Driver(BaseDriver):
             return False
         self._steppers = []
         self._box_up_since = None
+        self._empty_since.clear()
         deadline = time.monotonic() + MOONRAKER_READY_SECONDS
         while time.monotonic() < deadline:
             await asyncio.sleep(2.0)
@@ -1426,15 +1496,24 @@ class Driver(BaseDriver):
                 return
         response.raise_for_status()
 
-    async def _read_text(self, path: str) -> str | None:
-        """A config file's text; None if it doesn't exist or can't be read."""
+    async def _read_text(self, path: str, strict: bool = False) -> str | None:
+        """A config file's text; None if it doesn't exist or can't be read.
+
+        With strict, None means only "doesn't exist": a failed read is raised, so
+        a file that couldn't be read isn't taken for a missing one.
+        """
         try:
             response = await self._client.get(f"{self._url}/server/files/config/{quote(path)}")
-            if response.status_code != 200:
-                return None
-            return response.text
         except httpx.HTTPError:
+            if strict:
+                raise
             return None
+        if response.status_code == 200:
+            return response.text
+        if strict and response.status_code != 404:
+            response.raise_for_status()
+            raise RuntimeError(f"couldn't read {path} (HTTP {response.status_code})")
+        return None
 
     # ------------------------------------------------------------------ #
     # Spool locations (only if you turned it on)                          #
@@ -1571,6 +1650,27 @@ class Driver(BaseDriver):
         failed: list[Report] = []
         for report in reports:
             try:
+                if report.spool_id is None:
+                    # The spool the driver knows is in the slot, taken before the
+                    # lookup: kept if the lookup fails, so a retry can't charge a
+                    # spool put in later.
+                    known = self._assigned.get(report.slot)
+                    try:
+                        spool_id = await self._slot_spool(report.slot)
+                    except Exception:
+                        if known is not None:
+                            report = dataclasses.replace(report, spool_id=known)
+                        raise
+                    if spool_id is None:
+                        self._assigned.pop(report.slot, None)
+                        self._unassigned_mm += report.length_mm
+                        logger.info(
+                            "No spool assigned to %s: %.0f mm not charged",
+                            _slot_name(report.slot),
+                            report.length_mm,
+                        )
+                        continue
+                    report = dataclasses.replace(report, spool_id=spool_id)
                 await self._record(report)
             except Exception as err:  # e.g. database busy: keep it and try again
                 logger.warning("Couldn't record %s: %s", report.key, err)
@@ -1578,30 +1678,24 @@ class Driver(BaseDriver):
                 failed.append(report)
         self._retry = failed
 
-    async def _record(self, report: Report) -> None:
+    async def _slot_spool(self, slot: int) -> int | None:
+        """The spool FilaMan has assigned to a slot now, or None."""
         async with async_session_maker() as db:
-            spool_id = (
+            return (
                 await db.execute(
                     select(PrinterSlotAssignment.spool_id)
                     .join(PrinterSlot, PrinterSlotAssignment.slot_id == PrinterSlot.id)
                     .where(
                         PrinterSlot.printer_id == self.printer_id,
-                        PrinterSlot.slot_no == report.slot,
+                        PrinterSlot.slot_no == slot,
                     )
                 )
             ).scalar_one_or_none()
-            if spool_id is None:
-                self._assigned.pop(report.slot, None)
-                self._unassigned_mm += report.length_mm
-                logger.info(
-                    "No spool assigned to %s: %.0f mm not charged",
-                    _slot_name(report.slot),
-                    report.length_mm,
-                )
-                return
 
+    async def _record(self, report: Report) -> None:
+        async with async_session_maker() as db:
             service = SpoolService(db)
-            spool = await service.get_spool(spool_id)
+            spool = await service.get_spool(report.spool_id)
             if spool is None:
                 return
             filament = spool.filament
