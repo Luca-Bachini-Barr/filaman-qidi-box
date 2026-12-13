@@ -3076,3 +3076,35 @@ def test_a_touchscreen_restart_after_an_owed_moonraker_restart_is_crossed_off(wo
     run(driver._sync_safely())
     assert world.restarted.count("qidi-client") == 1
     assert driver.health()["restarts_owed"] is None
+
+
+def test_each_setup_restart_is_crossed_off_before_the_next(world, monkeypatch, clock):
+    driver = setting_up(world, monkeypatch, clock)
+    restart = driver._restart_moonraker
+    seen = []
+
+    async def watch():
+        seen.append((world.uploads.get(STATE) or {}).get("restarts_owed"))
+        return await restart()
+
+    driver._restart_moonraker = watch
+    run(driver._sync_safely())
+    assert seen == [{"setup": ["moonraker"]}]
+
+
+def test_no_touchscreen_retry_with_sync_and_setup_off(world, monkeypatch):
+    world.uploads[STATE] = {"restarts_owed": {"reload": ["touchscreen"]}}
+    driver = world.driver()
+    monkeypatch.setattr(module.asyncio, "sleep", _no_sleep)
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert "qidi-client" not in world.restarted
+
+
+def test_a_sync_reload_removes_a_cut_off_setups_command_first(world, monkeypatch):
+    macro = "klipper-macros-qd/zz_filaman_setup.cfg"
+    world.uploads[macro] = "# Written by the FilaMan QIDI Box plugin for a one-off setup, and deleted again.\n"
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert macro in world.deleted and "klipper" in world.restarted

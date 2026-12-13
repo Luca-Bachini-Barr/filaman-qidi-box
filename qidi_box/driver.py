@@ -1159,6 +1159,11 @@ class Driver(BaseDriver):
                 return record
             if self._sync_paused(record):
                 return record
+            # A cut-off setup's command would be loaded again by the restart.
+            if not await self._remove_setup_leftovers():
+                record["result"] = "written, Klipper restart failed, will retry"
+                record["klipper_restarted"] = False
+                return record
             record["klipper_restarted"] = await self._restart_klipper()
             if not record["klipper_restarted"]:
                 record["result"] = (
@@ -1312,6 +1317,8 @@ class Driver(BaseDriver):
         """
         if "touchscreen" not in self._reload_owed or "klipper" in self._reload_owed:
             return
+        if not (self._sync or self._auto_setup):
+            return  # both turned off: the driver leaves the printer's services alone
         if "moonraker" in self._restarts_due or time.monotonic() < self._next_touchscreen_retry:
             return
         self._next_touchscreen_retry = time.monotonic() + SYNC_SECONDS
@@ -1631,6 +1638,7 @@ class Driver(BaseDriver):
             restarted = await (self._restart_klipper() if service == "klipper" else self._restart_moonraker())
             if restarted:
                 self._restarts_due.discard(service)
+                await self._save_owed()  # before the next restart's wait
             elif not (service == "klipper" and self._klipper_state == "busy"):
                 # Stays owed, and is tried again before the next setup.
                 problems.append(f"{service.capitalize()} didn't restart")
