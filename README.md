@@ -93,9 +93,9 @@ Then restart Moonraker.
 
 - **Each slot it sets:** it reads the printer's answer. If the printer refuses an added filament, the driver sets the stock match instead (e.g. Generic PETG), so the slot isn't left with the old filament. It records the refusal in `last_printer_update` and uses the stock list until the link is back.
 - **Link check:** when it starts, after it reloads the list, and after a firmware change, it sends a slot the added filament it already holds (slots read from an RFID tag are skipped). Accepted or refused, the slot is unchanged, and the answer tells whether the printer reads the copy. `filament_list_link` in the health shows `linked`, `not linked` or `unverified` (no slot holds an added filament to test with).
-- **Firmware fingerprint:** each board's version and the time `.moonraker.conf.bkp` was written, which QIDI's updates rewrite. It is kept in `filament_custom/filaman-qidi-box.json`. A change shows as `firmware.changed_from` until the link is confirmed on the new firmware.
+- **Firmware fingerprint:** each board's version and the time `.moonraker.conf.bkp` was written, which QIDI's updates rewrite. It is kept in `filament_custom/filaman-qidi-box.json` (or `filaman-qidi-box.state.json` if your list copy has that name), and replaced only once the link is confirmed on the new firmware. A change shows as `firmware.changed_from` until the link is confirmed on the new firmware.
 
-While the link is broken, adding filaments pauses (the **Sync filaments now** button says why), and the link is checked again every 10 minutes. To restore it, copy the new stock file over the copy, so you keep anything QIDI added, then redo the link and run a sync. Your filaments are added back:
+While the link is broken, or after a firmware change until the link is confirmed on the new firmware, adding filaments pauses (the **Sync filaments now** button says why). The firmware and an unconfirmed link are checked again every 10 minutes. The check only uses a loaded slot, reads it fresh just before sending, and never sends anything that couldn't be quoted safely in G-code. To restore it, copy the new stock file over the copy, so you keep anything QIDI added, then redo the link and run a sync. Your filaments are added back:
 
 ```sh
 cp -p /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json \

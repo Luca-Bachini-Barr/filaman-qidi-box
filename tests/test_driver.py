@@ -117,6 +117,8 @@ class World:
         self.refuse = set()
         self.mcu_version = "02.01.01.09"
         self.config_files = [{"filename": ".moonraker.conf.bkp", "modified": 1795000000.0}]
+        self.fail_directory = False
+        self.fail_state_upload = False
         monkeypatch.setattr(module, "async_session_maker", lambda: FakeSession(self))
         world = self
 
@@ -165,6 +167,8 @@ class World:
                 if url.endswith("/server/gcode_store?count=30"):
                     return Response({"gcode_store": list(world.console)})
                 if url.endswith("/server/files/directory?path=config"):
+                    if world.fail_directory:
+                        raise OSError("timed out")
                     return Response({"dirs": [], "files": world.config_files})
                 if "/server/files/config/" in url and module.STATE_FILE in url:
                     path = url.split("/server/files/config/", 1)[1]
@@ -187,6 +191,8 @@ class World:
                     raise OSError("printer off")
                 if url.endswith("/server/files/upload"):
                     name, body, _type = files["file"]
+                    if world.fail_state_upload and name == module.STATE_FILE:
+                        return Response(None, status_code=500)
                     world.uploads[f"{data['path']}/{name}"] = module.json.loads(body)
                     if name == "filament-0.4.json":
                         world.filament_list = module.json.loads(body)
@@ -1561,3 +1567,143 @@ def test_a_refused_stock_filament_doesnt_blame_the_link(world):
     update = driver.health()["last_printer_update"]
     assert update["error"] == "the printer refused the filament"
     assert driver.health()["filament_list_link"] is None
+
+
+def test_the_probe_never_sends_unsafe_details(world, monkeypatch, clock):
+    driver = linked_world(world, monkeypatch, clock)
+    world.status["box_extras"]["boxes"][0]["filament_info"][0]["vendor_str"] = "Ev'il"
+    run(driver._sync_safely())
+    assert world.scripts == []
+    with pytest.raises(ValueError):
+        run(driver._set_slot(0, "047FD5", "Elegoo", "PETG\nM112"))
+    with pytest.raises(ValueError):
+        run(driver._set_slot(0, "04'FD5", "Elegoo", "PETG"))
+
+
+def test_the_state_file_is_never_the_list(world):
+    driver = world.driver(printer_filament_list="lists/filaman-qidi-box.json")
+    assert driver._state_path() == ("lists", "filaman-qidi-box.state.json")
+    assert world.driver()._state_path() == ("filament_custom", "filaman-qidi-box.json")
+
+
+def test_sync_stops_if_an_assignment_breaks_the_link_meanwhile(world, monkeypatch, clock):
+    driver = linked_world(world, monkeypatch, clock, [("ELEGOO", "Translucent Blue", "PETG")])
+    run(driver._sync_safely())  # link confirmed; the sync then adds the filament
+    world.uploads.pop("filament_custom/filament-0.4.json", None)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    owned = driver._owned_filaments
+
+    async def link_breaks():
+        driver._link_broken("the printer refused Elegoo PETG")
+        return await owned()
+
+    driver._owned_filaments = link_breaks
+    world.restarted.clear()
+    driver._next_sync = 0.0
+    run(driver._sync_safely())
+    assert "filament_custom/filament-0.4.json" not in world.uploads and world.restarted == []
+    assert driver.health()["last_filament_sync"]["result"].startswith("paused")
+
+
+def test_slot_commands_hold_the_slot_lock(world):
+    world.filament_list = {
+        "Bambu PLA Matte": {"type": "PLA", "filament_vendor": "Bambu", "filament_id": "QFL33"}}
+    driver = world.driver()
+    run(driver._poll())
+    held = []
+    send = driver._set_slot
+
+    async def watching(*args):
+        held.append(driver._slot_lock.locked())
+        return await send(*args)
+
+    driver._set_slot = watching
+    run(driver.send_filament_to_tray(0, 1, {"color": "68724D"}, spool_id=7))
+    assert held == [True]
+
+
+def test_the_probe_reads_the_slot_fresh(world, monkeypatch, clock):
+    driver = linked_world(world, monkeypatch, clock)
+    # Since the last poll the slot was set to a stock filament.
+    world.status = status(empty=())
+    run(driver._sync_safely())
+    assert world.scripts == []
+
+
+def test_empty_slots_are_never_probed(world, monkeypatch, clock):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    with_added_filament(world)
+    world.status["box_stepper slot0"]["runout_button"] = 1  # empty, details left over
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert world.scripts == []
+    assert driver.health()["filament_list_link"]["state"] == "unverified"
+
+
+def test_the_firmware_is_checked_again_later(world, monkeypatch, clock):
+    driver = linked_world(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    assert driver.health()["firmware"]["changed_from"] is None
+    world.mcu_version = "02.01.02.00"  # updated while FilaMan kept running
+    world.refuse = {"Elegoo PETG"}
+    clock[0] += module.SYNC_SECONDS
+    run(driver._sync_safely())
+    assert driver.health()["firmware"]["changed_from"]["mcu"] == "02.01.01.09"
+    assert driver.health()["filament_list_link"]["state"] == "not linked"
+
+
+def test_a_failed_firmware_check_is_retried(world, monkeypatch, clock):
+    driver = linked_world(world, monkeypatch, clock)
+    world.fail_directory = True
+    run(driver._sync_safely())
+    assert driver.health()["firmware"] is None
+    world.fail_directory = False
+    clock[0] += 1
+    run(driver._sync_safely())
+    assert driver.health()["firmware"]["fingerprint"]["mcu"] == "02.01.01.09"
+
+
+def test_new_firmware_pauses_the_sync_until_the_link_is_confirmed(world, monkeypatch, clock):
+    world.uploads["filament_custom/filaman-qidi-box.json"] = {"firmware": {"mcu": "old"}}
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    driver._connected = True
+    world.status = status(empty=())  # nothing to probe with
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert driver.health()["filament_list_link"]["state"] == "unverified"
+    sync = driver.health()["last_filament_sync"]
+    assert sync["result"] == ("paused: the printer's firmware changed and the filament "
+                              "list link isn't confirmed yet")
+    assert "filament_custom/filament-0.4.json" not in world.uploads
+
+
+def test_an_unverified_link_is_tested_again(world, monkeypatch, clock):
+    driver = syncing(world, monkeypatch, [])
+    driver._connected = True
+    world.status = status(empty=())
+    run(driver._poll())
+    run(driver._sync_safely())
+    assert driver.health()["filament_list_link"]["state"] == "unverified"
+    with_added_filament(world)  # an added filament is loaded later
+    run(driver._poll())
+    clock[0] += module.SYNC_SECONDS
+    run(driver._sync_safely())
+    assert world.scripts == [PROBE]
+    assert driver.health()["filament_list_link"]["state"] == "linked"
+
+
+def test_the_new_baseline_is_saved_before_the_change_is_cleared(world, monkeypatch, clock):
+    world.uploads["filament_custom/filaman-qidi-box.json"] = {"firmware": {"mcu": "old"}}
+    world.fail_state_upload = True
+    driver = linked_world(world, monkeypatch, clock)
+    run(driver._sync_safely())
+    link = driver.health()["filament_list_link"]
+    assert link["state"] == "linked" and link["error"] == "HTTP 500"
+    assert driver.health()["firmware"]["changed_from"] == {"mcu": "old"}
+    assert driver.health()["last_filament_sync"]["result"].startswith("paused: the printer's firmware")
+    world.fail_state_upload = False
+    clock[0] += module.SYNC_SECONDS
+    run(driver._sync_safely())
+    assert driver.health()["firmware"]["changed_from"] is None
+    assert world.uploads["filament_custom/filaman-qidi-box.json"]["firmware"]["mcu"] == "02.01.01.09"

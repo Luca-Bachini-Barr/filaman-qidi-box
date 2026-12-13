@@ -27,7 +27,7 @@ from app.services.spool_service import SpoolService
 from sqlalchemy import select
 
 from .catalog import Catalog, match, parse_printer_list
-from .listcheck import fingerprint, is_stock, probe_slot, refused
+from .listcheck import fingerprint, is_stock, probe_slot, refused, sendable
 from .sync import Owned, plan
 from .usage import Report, UsageTracker, length_to_grams, parse_slot
 
@@ -160,7 +160,9 @@ class Driver(BaseDriver):
         self._next_link_check = 0.0
         self._mcus: list[str] = []
         self._firmware: dict[str, Any] | None = None
-        self._firmware_checked = False
+        self._next_firmware_check = 0.0
+        # Slot commands and the link state they show are handled one at a time.
+        self._slot_lock = asyncio.Lock()
 
     def validate_config(self) -> None:
         if not self._url.startswith(("http://", "https://")):
@@ -495,39 +497,53 @@ class Driver(BaseDriver):
             result["skipped"] = "name can't be sent"
             return
         try:
-            accepted = await self._set_slot(slot, color, vendor, name)
-            if accepted is False:
-                # Left as it was by the printer. An added filament refused means the
-                # printer isn't reading the copy: fall back to its stock list.
-                result["refused"] = f"{vendor} {name}"
-                if not is_stock(vendor, name):
-                    self._link_broken(f"the printer refused {vendor} {name}")
-                fallback = match(
-                    manufacturer,
-                    str(getattr(filament, "designation", "") or ""),
-                    str(getattr(filament, "material_type", "") or ""),
-                )
-                if fallback is None or fallback == (vendor, name):
-                    result["error"] = "the printer refused the filament"
-                    logger.warning("The printer refused %s %s for %s", vendor, name, _slot_name(slot))
-                    return
-                vendor, name = fallback
-                result.update(vendor=vendor, filament=name, catalog="built-in (printer refused the copy's)")
-                accepted = await self._set_slot(slot, color, vendor, name)
-                if accepted is False:
-                    result["error"] = "the printer refused the filament"
-                    return
-            elif accepted and catalog is not None and not is_stock(vendor, name):
-                await self._link_confirmed(f"the printer accepted {vendor} {name}")
+            # One slot command and its link-state update at a time, so results are
+            # applied in the order the printer answered them.
+            async with self._slot_lock:
+                await self._send_assignment(result, slot, color, vendor, name, manufacturer, filament, catalog)
         except Exception as err:  # the assignment itself already succeeded
             result["error"] = str(err) or type(err).__name__
             logger.warning("Couldn't set %s on the printer: %s", _slot_name(slot), result["error"])
-            return
+
+    async def _send_assignment(
+        self, result: dict[str, Any], slot: int, color: str, vendor: str, name: str,
+        manufacturer: str, filament: Any, catalog: Catalog | None,
+    ) -> None:
+        accepted = await self._set_slot(slot, color, vendor, name)
+        if accepted is False:
+            # Left as it was by the printer. An added filament refused means the
+            # printer isn't reading the copy: fall back to its stock list.
+            result["refused"] = f"{vendor} {name}"
+            if not is_stock(vendor, name):
+                self._link_broken(f"the printer refused {vendor} {name}")
+            fallback = match(
+                manufacturer,
+                str(getattr(filament, "designation", "") or ""),
+                str(getattr(filament, "material_type", "") or ""),
+            )
+            if fallback is None or fallback == (vendor, name):
+                result["error"] = "the printer refused the filament"
+                logger.warning("The printer refused %s %s for %s", vendor, name, _slot_name(slot))
+                return
+            vendor, name = fallback
+            result.update(vendor=vendor, filament=name, catalog="built-in (printer refused the copy's)")
+            accepted = await self._set_slot(slot, color, vendor, name)
+            if accepted is False:
+                result["error"] = "the printer refused the filament"
+                return
+        elif accepted and catalog is not None and not is_stock(vendor, name):
+            await self._link_confirmed(f"the printer accepted {vendor} {name}")
         result["ok"] = True
         logger.info("Set %s on the printer to %s %s #%s", _slot_name(slot), vendor, name, color.upper())
 
     async def _set_slot(self, slot: int, color: str, vendor: str, name: str) -> bool | None:
-        """Send a slot's filament: True accepted, False refused, None unknown."""
+        """Send a slot's filament: True accepted, False refused, None unknown.
+
+        Everything sent is checked here too: only a six-digit hex colour, and a
+        vendor and name that can't end the quoted value or the G-code line.
+        """
+        if not re.fullmatch(r"[0-9A-Fa-f]{6}", color) or not (sendable(vendor) and sendable(name)):
+            raise ValueError("filament details can't be sent safely")
         script = (
             f"UPDATE_FILAMENT_INFORMATION SLOT={slot} COLOR='{color.upper()}' "
             f"VENDOR='{vendor}' FILAMENT='{name}'"
@@ -555,14 +571,23 @@ class Driver(BaseDriver):
     async def _link_confirmed(self, detail: str) -> None:
         self._list_linked = True
         self._link = {"at": datetime.now(UTC).isoformat(), "state": "linked", "detail": detail}
-        # The link survived whatever changed the firmware: that is the new normal.
-        if self._firmware and self._firmware.get("changed_from") is not None:
+        await self._save_firmware_baseline()
+
+    async def _save_firmware_baseline(self) -> None:
+        """Once the link is confirmed on changed firmware, that firmware is the new normal.
+
+        The change stays pending (and adding filaments paused) until it is saved; a
+        failed save is retried at the next firmware check.
+        """
+        if self._list_linked and self._firmware and self._firmware.get("changed_from") is not None:
             await self._write_state({"firmware": self._firmware["fingerprint"]})
             self._firmware["changed_from"] = None
 
     def _state_path(self) -> tuple[str, str]:
-        folder = self._filament_list.rpartition("/")[0]
-        return folder, STATE_FILE
+        folder, _, list_name = self._filament_list.rpartition("/")
+        # Never the list itself, whatever it is called.
+        name = STATE_FILE if list_name != STATE_FILE else "filaman-qidi-box.state.json"
+        return folder, name
 
     async def _read_state(self) -> dict[str, Any] | None:
         folder, name = self._state_path()
@@ -579,69 +604,90 @@ class Driver(BaseDriver):
         await self._upload(folder, name, data)
 
     async def _check_firmware(self) -> None:
-        """Compare the firmware with the one the link was last confirmed on."""
-        self._firmware_checked = True
+        """Compare the firmware with the one the link was last confirmed on.
+
+        Runs when the driver starts and every SYNC_SECONDS; only a check that gets
+        through schedules the next. A change makes the link unconfirmed until it is
+        tested on the new firmware.
+        """
         query = "&".join(quote(name) for name in self._mcus)
         status = (await self._get(f"/printer/objects/query?{query}"))["status"] if query else {}
         mcus = {name: status.get(name) for name in self._mcus}
         files = (await self._get("/server/files/directory?path=config")).get("files") or []
         current = fingerprint(mcus, files)
         stored = await self._read_state()
-        self._firmware = {"fingerprint": current, "changed_from": None}
+        previous = (self._firmware or {}).get("changed_from")
         if not stored or "firmware" not in stored:
             await self._write_state({"firmware": current})
         elif stored["firmware"] != current:
-            self._firmware["changed_from"] = stored["firmware"]
-            self._link_due = True
-            logger.warning(
-                "QIDI Box printer %s: the printer's firmware changed; checking the filament list link",
-                self.printer_id,
-            )
+            previous = stored["firmware"]
+            if not self._firmware or self._firmware.get("fingerprint") != current:
+                logger.warning(
+                    "QIDI Box printer %s: the printer's firmware changed; checking the filament list link",
+                    self.printer_id,
+                )
+                # Whatever was known about the link was on the old firmware.
+                self._list_linked = None
+                self._link_due = True
+        else:
+            previous = None
+        self._firmware = {"fingerprint": current, "changed_from": previous}
+        self._next_firmware_check = time.monotonic() + SYNC_SECONDS
+        await self._save_firmware_baseline()
 
     def _box_settled(self) -> bool:
         return self._box_up_since is not None and time.monotonic() - self._box_up_since >= SETTLE_SECONDS
+
+    def _present_slots(self, status: dict[str, Any]) -> list[int]:
+        return [
+            slot for slot in self._steppers
+            if (status.get(f"box_stepper slot{slot}") or {}).get("runout_button") != 1
+        ]
+
+    def _unverified(self, detail: str) -> None:
+        if self._list_linked is not True:
+            self._link = {"at": datetime.now(UTC).isoformat(), "state": "unverified", "detail": detail}
 
     async def _maybe_check_link(self, force: bool = False) -> None:
         """Test the link by sending a slot the added filament it already has.
 
         Due when the driver starts, after the driver reloads the printer's list, after
-        a firmware change, and every SYNC_SECONDS while the link is broken, so it is
-        noticed once the setup is redone. Accepted or refused, the slot is unchanged.
+        a firmware change, and every SYNC_SECONDS until the link is confirmed (so a
+        broken one is noticed once the setup is redone). Accepted or refused, the slot
+        is unchanged.
         """
         if not self._filament_list or not self._box_settled() or not self._idle():
             return
-        if not self._firmware_checked:
-            await self._check_firmware()
         now = time.monotonic()
-        broken_recheck = self._list_linked is False and now >= self._next_link_check
-        if not (force or self._link_due or broken_recheck):
+        if now >= self._next_firmware_check:
+            await self._check_firmware()
+        retry = self._list_linked is not True and now >= self._next_link_check
+        if not (force or self._link_due or retry):
             return
-        self._link_due = False
         self._next_link_check = now + SYNC_SECONDS
-        probe = probe_slot(self._status.get("box_extras") or {}, self._steppers)
-        if probe is None:
-            if self._list_linked is None:
-                self._link = {
-                    "at": datetime.now(UTC).isoformat(),
-                    "state": "unverified",
-                    "detail": "no slot has an added filament to test with",
-                }
-            return
         if not await self._idle_now():
-            self._link_due = True
             return
-        accepted = await self._set_slot(probe["slot"], probe["color"], probe["vendor"], probe["name"])
-        label = f"{probe['vendor']} {probe['name']} in {_slot_name(probe['slot'])}"
-        if accepted is True:
-            await self._link_confirmed(f"the printer accepted {label}")
-        elif accepted is False:
-            self._link_broken(f"the printer refused {label}")
-        else:
-            self._link = {
-                "at": datetime.now(UTC).isoformat(),
-                "state": "unverified",
-                "detail": "couldn't read the printer's answer",
-            }
+        # Assignments use the same lock, and the slot is read fresh under it: the
+        # probe resends exactly what the slot holds now.
+        async with self._slot_lock:
+            fresh = (await self._get(
+                "/printer/objects/query?box_extras&"
+                + "&".join(quote(f"box_stepper slot{slot}") for slot in self._steppers)
+            ))["status"]
+            probe = probe_slot(fresh.get("box_extras") or {}, self._present_slots(fresh))
+            if probe is None:
+                self._link_due = False
+                self._unverified("no loaded slot has an added filament to test with")
+                return
+            accepted = await self._set_slot(probe["slot"], probe["color"], probe["vendor"], probe["name"])
+            self._link_due = False
+            label = f"{probe['vendor']} {probe['name']} in {_slot_name(probe['slot'])}"
+            if accepted is True:
+                await self._link_confirmed(f"the printer accepted {label}")
+            elif accepted is False:
+                self._link_broken(f"the printer refused {label}")
+            else:
+                self._unverified("couldn't read the printer's answer")
 
     # ------------------------------------------------------------------ #
     # Adding your filaments to the printer's list (cont.)                 #
@@ -746,11 +792,11 @@ class Driver(BaseDriver):
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # reported; the sync below decides for itself
-                self._link = {
-                    "at": datetime.now(UTC).isoformat(),
-                    "state": "unverified",
-                    "error": str(err) or type(err).__name__,
-                }
+                message = str(err) or type(err).__name__
+                logger.warning("QIDI Box printer %s: filament list check: %s", self.printer_id, message)
+                state = "linked" if self._list_linked else "not linked" if self._list_linked is False else "unverified"
+                self._link = {**(self._link or {"state": state}), "error": message,
+                              "error_at": datetime.now(UTC).isoformat()}
             try:
                 return await self._maybe_sync(force)
             except asyncio.CancelledError:
@@ -788,6 +834,19 @@ class Driver(BaseDriver):
             )
         return record
 
+    def _sync_paused(self, record: dict[str, Any]) -> bool:
+        """Whether adding filaments must wait: the printer isn't reading the copy, or
+        new firmware hasn't been shown to keep the link yet."""
+        if self._list_linked is False:
+            reason = NOT_LINKED
+        elif self._firmware and self._firmware.get("changed_from") is not None:
+            reason = "the printer's firmware changed and the filament list link isn't confirmed yet"
+        else:
+            return False
+        record["result"] = f"paused: {reason}"
+        self._next_sync = time.monotonic() + SYNC_SECONDS
+        return True
+
     async def _maybe_sync(self, force: bool = False) -> dict[str, Any] | None:
         """Add your filaments the printer's list lacks, then have the printer load it.
 
@@ -807,10 +866,7 @@ class Driver(BaseDriver):
             return None
         record: dict[str, Any] = {"at": datetime.now(UTC).isoformat()}
         self._last_sync = record
-        if self._list_linked is False:
-            # Writing the copy and restarting Klipper would change nothing.
-            record["result"] = f"paused: {NOT_LINKED}"
-            self._next_sync = time.monotonic() + SYNC_SECONDS
+        if self._sync_paused(record):
             return record
         current = await self._read_list()
         if current is None:
@@ -836,6 +892,9 @@ class Driver(BaseDriver):
         record.update(
             checked=len(owned), added=result.added, present=result.present, skipped=result.skipped
         )
+        # An assignment may have found the link broken while this check ran.
+        if self._sync_paused(record):
+            return record
         if result.added:
             folder, _, name = self._filament_list.rpartition("/")
             stem = name.rsplit(".", 1)[0]
@@ -858,6 +917,8 @@ class Driver(BaseDriver):
         if not await self._idle_now():
             record["result"] = "written, Klipper restart waits for the print"
             record["klipper_restarted"] = False
+            return record
+        if self._sync_paused(record):
             return record
         record["klipper_restarted"] = await self._restart_klipper()
         if not record["klipper_restarted"]:

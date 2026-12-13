@@ -16,11 +16,18 @@ from __future__ import annotations
 
 from typing import Any
 
-from .catalog import PRINTER_FILAMENTS, _key
+import re
+
+from .catalog import PRINTER_FILAMENTS, _key, _sendable
 
 REFUSED = "filament not found"
 # Rewritten by QIDI's updates: its modification time is part of the fingerprint.
 FIRMWARE_FILES = (".moonraker.conf.bkp",)
+
+
+def sendable(text: str) -> bool:
+    """Safe between single quotes in a G-code line, and not blank."""
+    return isinstance(text, str) and _sendable(text)
 
 
 def is_stock(vendor: str, name: str) -> bool:
@@ -31,22 +38,27 @@ def is_stock(vendor: str, name: str) -> bool:
 def refused(store: list[dict[str, Any]], script: str) -> bool | None:
     """Whether the printer refused `script`, by the console answer after it.
 
-    None when the command isn't in the console's history, so the answer is unknown.
+    Only the responses up to the next command count, so another command's refusal
+    isn't taken for this one's. None when the command isn't in the console's
+    history, so the answer is unknown.
     """
     for index in range(len(store) - 1, -1, -1):
         entry = store[index]
         if entry.get("type") == "command" and entry.get("message") == script:
-            return any(
-                later.get("type") == "response" and REFUSED in str(later.get("message", "")).lower()
-                for later in store[index + 1 :]
-            )
+            for later in store[index + 1 :]:
+                if later.get("type") == "command":
+                    break
+                if later.get("type") == "response" and REFUSED in str(later.get("message", "")).lower():
+                    return True
+            return False
     return None
 
 
 def probe_slot(box_extras: dict[str, Any], slots: list[int]) -> dict[str, Any] | None:
-    """A slot holding an added (not stock) filament, as {slot, color, vendor, name}.
+    """A loaded slot holding an added (not stock) filament, as {slot, color, vendor, name}.
 
-    Slots whose filament was read from an RFID tag are left alone.
+    `slots` are the slots with filament in them. Slots whose filament was read from
+    an RFID tag are left alone, and so is anything that couldn't be sent safely.
     """
     boxes = (box_extras or {}).get("boxes") or []
     for slot in slots:
@@ -61,7 +73,10 @@ def probe_slot(box_extras: dict[str, Any], slots: list[int]) -> dict[str, Any] |
         name = str(info.get("filament_str") or "")
         colors = info.get("color_rgb_str") or []
         color = str(colors[0] if colors else "").lstrip("#").upper()
-        if vendor and name and len(color) == 6 and not is_stock(vendor, name):
+        if (
+            sendable(vendor) and sendable(name) and re.fullmatch(r"[0-9A-F]{6}", color)
+            and not is_stock(vendor, name)
+        ):
             return {"slot": slot, "color": color, "vendor": vendor, "name": name}
     return None
 

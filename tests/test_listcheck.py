@@ -61,3 +61,18 @@ def test_probe_slot_leaves_rfid_slots_alone():
     tagged = {**info("Elegoo", "PETG"), "info_from_rfid": 1}
     box = {"boxes": [{"filament_info": [tagged, info("Elegoo", "PLA Matte")]}]}
     assert probe_slot(box, [0, 1])["slot"] == 1
+
+
+def test_refused_stops_at_the_next_command():
+    store = [
+        {"type": "command", "message": SCRIPT},
+        {"type": "command", "message": "UPDATE_FILAMENT_INFORMATION SLOT=2 ..."},
+        {"type": "response", "message": "// V2 filament not found: Other one"},
+    ]
+    assert refused(store, SCRIPT) is False
+
+
+def test_probe_slot_skips_unsafe_details():
+    box = {"boxes": [{"filament_info": [info("Ev'il", "PETG"), info("Elegoo", "PE\nTG"),
+                                        info("Elegoo", "PETG", "#04'FD5"), info("Elegoo", "PETG")]}]}
+    assert probe_slot(box, [0, 1, 2, 3])["slot"] == 3
