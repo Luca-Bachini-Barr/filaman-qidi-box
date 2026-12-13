@@ -102,6 +102,18 @@ def parse_printer_list(data: object) -> Catalog | None:
         catalog.setdefault(vendor, []).append((name, kind))
     return catalog or None
 
+def base_material(material: str) -> tuple[str, bool]:
+    """FilaMan's material as the printer's type, and whether it is a "+" grade.
+
+    "PLA+/Pro" is PLA+, "ABS+" is ABS+, "petg" is PETG. A compound material such
+    as "PC/ABS-FR" keeps its slash, and matches the printer's "PC-ABS-FR".
+    """
+    text = (material or "").strip().upper()
+    plus = "+" in text
+    text = re.sub(r"\s*/\s*PRO$", "", text).replace("+", "").strip()
+    return text, plus
+
+
 # Each vendor's everyday filament, picked when nothing in the spool's name says more.
 _DEFAULT_WORDS = {"basic"}
 
@@ -154,10 +166,12 @@ def match(
     own list when the driver could read it, else the copy above.
     """
     catalog = catalog or PRINTER_FILAMENTS
-    material = material or ""
+    # FilaMan's "PLA+/Pro" is the printer's PLA, with "+" as a word of the name.
+    material, plus = base_material(material or "")
+    designation = (designation or "") + (" +" if plus else "")
     vendor = _vendor_for(manufacturer or "", catalog)
     for candidate in dict.fromkeys([vendor, "Generic", "QIDI", *catalog]):
-        name = _best(catalog.get(candidate, []), material, designation or "")
+        name = _best(catalog.get(candidate, []), material, designation)
         if name:
             return candidate, name
     return None

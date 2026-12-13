@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 import time
@@ -26,6 +27,7 @@ from app.services.spool_service import SpoolService
 from sqlalchemy import select
 
 from .catalog import Catalog, match, parse_printer_list
+from .sync import Owned, plan
 from .usage import Report, UsageTracker, length_to_grams, parse_slot
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,14 @@ STEPPER_RE = re.compile(r"^box_stepper slot(\d+)$")
 # Where a printer with an extended filament list keeps a copy Moonraker can serve
 # (the list itself, in QIDI_Client's resources, is outside Moonraker's file roots).
 DEFAULT_FILAMENT_LIST = "filament_custom/filament-0.4.json"
+# How often the printer's list is checked against your spools, and how long to wait
+# for Klipper to come back after it is restarted to load a new list.
+SYNC_SECONDS = 600.0
+SYNC_RETRY_SECONDS = 60.0
+KLIPPER_READY_SECONDS = 90.0
+# The touchscreen app, which reads the list when it starts. Moonraker may restart it
+# once it is in moonraker.asvc (see the README).
+TOUCHSCREEN_SERVICE = "qidi-client"
 
 
 def _slot_name(slot: int) -> str:
@@ -124,6 +134,11 @@ class Driver(BaseDriver):
         self._filament_list = str(filament_list).strip().lstrip("/")
         self._filament_list_source = "built-in"
         self._last_printer_update: dict[str, Any] | None = None
+        self._sync = config.get("sync_filaments", False) is True
+        self._next_sync = 0.0
+        self._last_sync: dict[str, Any] | None = None
+        # A written list Klipper hasn't loaded yet.
+        self._reload_pending = False
 
     def validate_config(self) -> None:
         if not self._url.startswith(("http://", "https://")):
@@ -165,6 +180,16 @@ class Driver(BaseDriver):
                 self._last_error = message
                 self._steppers = []
                 self._box_up_since = None
+            if self._connected:
+                try:
+                    await self._maybe_sync()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # a failed sync is reported, polling goes on
+                    message = str(err) or type(err).__name__
+                    logger.warning("QIDI Box printer %s: filament sync: %s", self.printer_id, message)
+                    self._last_sync = {"at": datetime.now(UTC).isoformat(), "result": "failed", "error": message}
+                    self._next_sync = time.monotonic() + SYNC_RETRY_SECONDS
             printing = self._tracker.in_job
             await asyncio.sleep(PRINT_POLL_SECONDS if printing else IDLE_POLL_SECONDS)
 
@@ -490,6 +515,182 @@ class Driver(BaseDriver):
         return catalog
 
     # ------------------------------------------------------------------ #
+    # Adding your filaments to the printer's list                         #
+    # ------------------------------------------------------------------ #
+
+    def _idle(self) -> bool:
+        """No print running and Klipper ready, by the last poll."""
+        klipper = (self._status.get("webhooks") or {}).get("state", "ready")
+        return (
+            not self._tracker.in_job
+            and self._state not in ("printing", "paused")
+            and klipper == "ready"
+        )
+
+    async def _idle_now(self) -> bool:
+        """No print running and Klipper ready, asked of the printer now.
+
+        Checked just before anything is written or restarted: the last poll may be
+        seconds old, and the database lookup takes a moment too.
+        """
+        if not self._idle():
+            return False
+        status = (await self._get("/printer/objects/query?print_stats=state&webhooks=state"))["status"]
+        state = str((status.get("print_stats") or {}).get("state") or "")
+        klipper = (status.get("webhooks") or {}).get("state", "ready")
+        return state not in ("printing", "paused") and klipper == "ready" and not self._tracker.in_job
+
+    async def _owned_filaments(self) -> list[Owned]:
+        """The filaments you have a spool of that isn't archived."""
+        from app.models.filament import Filament
+        from app.models.spool import Spool
+        from sqlalchemy.orm import selectinload
+
+        owned_ids = select(Spool.filament_id).where(Spool.archived_at.is_(None))
+        query = (
+            select(Filament)
+            .options(selectinload(Filament.manufacturer))
+            .where(Filament.id.in_(owned_ids))
+        )
+        async with async_session_maker() as db:
+            filaments = (await db.execute(query)).scalars().all()
+        owned = []
+        for filament in filaments:
+            temps = filament.extruder_temp_range_c or {}
+            owned.append(
+                Owned(
+                    manufacturer=filament.manufacturer.name if filament.manufacturer else "",
+                    designation=filament.designation or "",
+                    material=filament.material_type or "",
+                    nozzle_min=temps.get("min"),
+                    nozzle_max=temps.get("max"),
+                )
+            )
+        return owned
+
+    async def _read_list(self) -> dict[str, Any] | None:
+        response = await self._client.get(f"{self._url}/server/files/config/{quote(self._filament_list)}")
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        data = response.json()
+        return data if isinstance(data, dict) and data else {}
+
+    async def _maybe_sync(self) -> None:
+        """Add your filaments the printer's list lacks, then have the printer load it.
+
+        Runs when the driver starts and every SYNC_SECONDS after, only with no print
+        running, and sooner after a failure. The list is written through Moonraker,
+        so the printer's own list must be a link to the copy (see the README). The
+        touchscreen app and then Klipper are restarted to load it. A reload that
+        couldn't be done is retried at the next check, even with nothing new to add.
+        """
+        if not self._sync or not self._filament_list or time.monotonic() < self._next_sync:
+            return
+        # Retry soon unless the check gets through.
+        self._next_sync = time.monotonic() + SYNC_RETRY_SECONDS
+        if not self._idle():
+            return
+        record: dict[str, Any] = {"at": datetime.now(UTC).isoformat()}
+        self._last_sync = record
+        current = await self._read_list()
+        if current is None:
+            record["result"] = "no filament list copy on the printer"
+            self._next_sync = time.monotonic() + SYNC_SECONDS
+            return
+        if not current:
+            record["result"] = "filament list copy is not a filament list"
+            self._next_sync = time.monotonic() + SYNC_SECONDS
+            return
+        owned = await self._owned_filaments()
+        result = plan(current, owned)
+        if result.added:
+            if not await self._idle_now():
+                record["result"] = "printer busy, will retry"
+                return
+            # Plan again on the list as it is now, so an edit made meanwhile is kept.
+            latest = await self._read_list()
+            if latest and latest != current:
+                current, result = latest, plan(latest, owned)
+        record.update(
+            checked=len(owned), added=result.added, present=result.present, skipped=result.skipped
+        )
+        if result.added:
+            folder, _, name = self._filament_list.rpartition("/")
+            stem = name.rsplit(".", 1)[0]
+            await self._upload(folder, f"{stem}.previous.json", current)
+            await self._upload(folder, name, result.data)
+            self._reload_pending = True
+            logger.info(
+                "QIDI Box printer %s: added %s to the printer's filament list",
+                self.printer_id,
+                ", ".join(item["filament"] for item in result.added),
+            )
+        if not self._reload_pending:
+            record["result"] = "up to date"
+            self._next_sync = time.monotonic() + SYNC_SECONDS
+            return
+        record["result"] = "added" if result.added else "reloading"
+        # The touchscreen first: if FilaMan stops while Klipper restarts, the
+        # touchscreen has still loaded the new list. It copes with Klipper restarting.
+        record["touchscreen_restarted"] = await self._restart_touchscreen()
+        if not await self._idle_now():
+            record["result"] = "written, Klipper restart waits for the print"
+            record["klipper_restarted"] = False
+            return
+        record["klipper_restarted"] = await self._restart_klipper()
+        if not record["klipper_restarted"]:
+            record["result"] = "written, Klipper restart failed, will retry"
+            return
+        self._reload_pending = False
+        self._next_sync = time.monotonic() + SYNC_SECONDS
+
+    async def _upload(self, folder: str, name: str, data: dict[str, Any]) -> None:
+        body = json.dumps(data, indent=4, ensure_ascii=False).encode()
+        response = await self._client.post(
+            f"{self._url}/server/files/upload",
+            files={"file": (name, body, "application/json")},
+            data={"root": "config", "path": folder},
+        )
+        response.raise_for_status()
+
+    async def _restart_klipper(self) -> bool:
+        """Restart Klipper and wait for it to be ready; False if it isn't in time."""
+        try:
+            response = await self._client.post(f"{self._url}/printer/restart")
+            response.raise_for_status()
+        except Exception as err:
+            logger.warning("QIDI Box printer %s: Klipper restart failed: %s",
+                           self.printer_id, str(err) or type(err).__name__)
+            return False
+        # Klipper's restart makes the Box report defaults for a moment.
+        self._steppers = []
+        self._box_up_since = None
+        deadline = time.monotonic() + KLIPPER_READY_SECONDS
+        while time.monotonic() < deadline:
+            await asyncio.sleep(2.0)
+            with contextlib.suppress(Exception):
+                if (await self._get("/printer/info")).get("state") == "ready":
+                    return True
+        return False
+
+    async def _restart_touchscreen(self) -> bool:
+        try:
+            response = await self._client.post(
+                f"{self._url}/machine/services/restart?service={TOUCHSCREEN_SERVICE}"
+            )
+            response.raise_for_status()
+        except Exception as err:
+            logger.warning(
+                "QIDI Box printer %s: couldn't restart the touchscreen (%s); it shows "
+                "new filaments after the printer is next switched on",
+                self.printer_id,
+                str(err) or type(err).__name__,
+            )
+            return False
+        return True
+
+    # ------------------------------------------------------------------ #
     # Charging spools                                                     #
     # ------------------------------------------------------------------ #
 
@@ -583,6 +784,9 @@ class Driver(BaseDriver):
             "last_printer_update": self._last_printer_update,
             "printer_filament_list": self._filament_list or None,
             "filament_list_source": self._filament_list_source,
+            "sync_filaments": self._sync,
+            "last_filament_sync": self._last_sync,
+            "filament_reload_pending": self._reload_pending,
         }
 
     async def get_display_state(self) -> dict[str, Any] | None:
