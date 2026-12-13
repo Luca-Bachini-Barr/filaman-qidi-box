@@ -32,7 +32,12 @@ def sendable(text: str) -> bool:
 
 def is_stock(vendor: str, name: str) -> bool:
     """Whether a stock Q2 has this filament (then it proves nothing about the link)."""
-    return any(_key(n) == _key(name) for n, _ in PRINTER_FILAMENTS.get(vendor, []))
+    return any(_name_key(n) == _name_key(name) for n, _ in PRINTER_FILAMENTS.get(vendor, []))
+
+
+def _name_key(text: str) -> str:
+    """A filament name to compare, keeping "+": "PLA+" isn't "PLA"."""
+    return re.sub(r"[^a-z0-9+]", "", text.lower())
 
 
 def refused(store: list[dict[str, Any]], script: str) -> bool | None:

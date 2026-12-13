@@ -147,7 +147,9 @@ def _best(entries: list[tuple[str, str]], material: str, designation: str) -> st
         if _key(kind) != _key(material):
             continue
         extra = _words(name) - _words(kind)
-        hits = len(extra & wanted)
+        # "Basic" is what a name without a finish means: it doesn't outweigh a
+        # finish the spool asks for.
+        hits = len((extra & wanted) - _DEFAULT_WORDS)
         misses = len(extra - wanted - _DEFAULT_WORDS)
         score = (hits - misses, -len(extra - wanted), -index)
         if best is None or score > best:

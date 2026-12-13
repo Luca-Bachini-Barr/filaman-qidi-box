@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 
@@ -45,9 +46,16 @@ def printer(tmp_path):
         "asvc": tmp_path / "pd" / "moonraker.asvc",
     }
 
+    # Never the real systemctl: it would restart this machine's touchscreen app.
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "systemctl").write_text(f'#!/bin/sh\necho "$@" >> {tmp_path / "systemctl.log"}\n')
+    (stubs / "systemctl").chmod(0o755)
+    env = {**os.environ, "PATH": f"{stubs}:{os.environ.get('PATH', '')}"}
+
     def run():
         subprocess.run(["bash", str(tmp_path / "s.sh"), str(paths["copy"]), str(paths["out"]),
-                        str(paths["asvc"]), str(paths["live"])], check=True, capture_output=True)
+                        str(paths["asvc"]), str(paths["live"])], check=True, capture_output=True, env=env)
         return paths["out"].read_text().strip()
 
     paths["run"] = run

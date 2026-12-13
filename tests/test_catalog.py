@@ -117,3 +117,10 @@ def test_match_uses_the_given_catalog():
     assert match("ELEGOO", "Galaxy Black", "PLA", catalog) == ("Elegoo", "PLA Galaxy")
     assert match("Bambu Lab", "Matte", "PLA", catalog) == ("Generic", "PLA")
     assert match("Bambu Lab", "Matte", "PETG", catalog) is None
+
+
+
+def test_basic_doesnt_outweigh_a_finish_the_spool_asks_for():
+    assert match("QIDI", "Basic Silk Gold", "PLA") == ("QIDI", "PLA Silk")
+    assert match("QIDI", "Basic Gold", "PLA") == ("QIDI", "PLA Basic")
+    assert match("QIDI", "Gold", "PLA") == ("QIDI", "PLA Basic")

@@ -54,6 +54,9 @@ class Report:
     length_mm: float
     key: str
     filename: str
+    # The spool charged, fixed at the first try, so a retry charges the same spool
+    # even if the slot has another one by then.
+    spool_id: int | None = None
 
 
 class UsageTracker:
@@ -110,7 +113,10 @@ class UsageTracker:
                 self._start(filename, filament_used, print_duration, slot, job_id)
             return reports
 
-        if active or (state in FINAL_STATES and filament_used >= self._last_used - 500):
+        # A finished job's total counts only if it's the job being tracked: after a
+        # gap in readings it may be another job's.
+        same_job = not filename or filename == self._filename
+        if active or (state in FINAL_STATES and same_job and filament_used >= self._last_used - 500):
             reports += self._apply(filament_used, slot)
             self._last_duration = print_duration
         if not active:

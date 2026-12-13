@@ -270,3 +270,18 @@ def test_idle_readings_do_nothing():
     assert tracker.update(**reading("standby", 0, "slot16", name="")) == []
     assert tracker.update(**reading("complete", 500, "slot0")) == []
     assert not tracker.in_job
+
+
+
+def test_another_jobs_final_total_isnt_charged_to_the_tracked_job():
+    tracker = UsageTracker(1)
+    reports = replay(
+        tracker,
+        [
+            reading("printing", 0, "slot0"),
+            reading("printing", 100, "slot0"),
+            # Readings missed: another job ran and finished meanwhile.
+            reading("complete", 1000, "slot0", name="b.gcode", duration=2000, job="2"),
+        ],
+    )
+    assert totals(reports) == {0: 100}
