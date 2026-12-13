@@ -69,7 +69,7 @@ With **Add my filaments to the printer** turned on, the driver checks the printe
 - **Settings:** copied from the vendor's own entry of that material, otherwise from Generic's. The nozzle temperatures come from FilaMan when they're set, and the id is the next free `QFL` number from QFL72.
 - **Skipped:** a filament the vendor already has, a Generic or unbranded one, and one whose material the printer has no entry for (e.g. PA6).
 
-It then writes the list back through Moonraker, keeping the old one as `filament-0.4.previous.json`. It restarts Klipper, so the Box accepts the new filaments, then restarts the touchscreen app. All of this happens only while no print is running, and it checks again just before restarting anything. The driver's health shows the last check as `last_filament_sync`.
+It then writes the list back through Moonraker, keeping the old one as `filament-0.4.previous.json`. It then restarts the touchscreen app, then Klipper, so the touchscreen shows the new filaments and the Box accepts them. To check straight away rather than wait up to 10 minutes, reconnect the printer in FilaMan: the driver checks when it starts. All of this happens only while no print is running, and it checks again just before restarting anything. The driver's health shows the last check as `last_filament_sync`.
 
 **One-time printer setup (Q2).** Moonraker can only write inside its own folders, and it may only restart services listed in `moonraker.asvc`. So, as the `qidi` user (e.g. with a temporary `gcode_shell_command`):
 

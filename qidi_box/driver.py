@@ -556,8 +556,8 @@ class Driver(BaseDriver):
 
         Runs when the driver starts and every SYNC_SECONDS after, only with no print
         running. The list is written through Moonraker, so the printer's own list
-        must be a link to the copy (see the README). Klipper is restarted to load
-        it, then the touchscreen app.
+        must be a link to the copy (see the README). The touchscreen app and then
+        Klipper are restarted to load it.
         """
         if not self._sync or not self._filament_list or time.monotonic() < self._next_sync:
             return
@@ -577,8 +577,9 @@ class Driver(BaseDriver):
         if not isinstance(current, dict) or not current:
             record["result"] = "filament list copy is not a filament list"
             return
-        result = plan(current, await self._owned_filaments())
-        record.update(added=result.added, skipped=result.skipped)
+        owned = await self._owned_filaments()
+        result = plan(current, owned)
+        record.update(checked=len(owned), added=result.added, skipped=result.skipped)
         if not result.added:
             record["result"] = "up to date"
             return
@@ -597,8 +598,10 @@ class Driver(BaseDriver):
             ", ".join(item["filament"] for item in result.added),
         )
         record["result"] = "added"
-        record["klipper_restarted"] = await self._restart_klipper()
+        # The touchscreen first: if FilaMan stops while Klipper restarts, the
+        # touchscreen has still loaded the new list. It copes with Klipper restarting.
         record["touchscreen_restarted"] = await self._restart_touchscreen()
+        record["klipper_restarted"] = await self._restart_klipper()
         # Klipper's restart makes the Box report defaults for a moment.
         self._steppers = []
         self._box_up_since = None

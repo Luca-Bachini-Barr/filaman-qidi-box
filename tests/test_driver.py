@@ -1068,7 +1068,7 @@ def test_sync_adds_missing_filaments_and_reloads_the_printer(world, monkeypatch)
     written = world.uploads["filament_custom/filament-0.4.json"]
     assert written["Elegoo PETG Translucent"]["filament_id"] == "QFL72"
     assert written["Elegoo PETG Translucent"]["nozzle_temperature"] == [230, 250]
-    assert world.restarted == ["klipper", "qidi-client"]
+    assert world.restarted == ["qidi-client", "klipper"]
     sync = driver.health()["last_filament_sync"]
     assert sync["result"] == "added"
     assert sync["added"] == [{"filament": "Elegoo PETG Translucent", "id": "QFL72",
