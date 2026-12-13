@@ -2512,3 +2512,27 @@ def test_an_unfinished_placement_moved_by_hand_since_stays_there(world):
     driver._locations_unfinished = True
     run(driver._reconcile_locations())
     assert store.spool_at[7] == 42 and store.unfinished == set() and store.originals == {7: SHELF}
+
+
+def test_a_spool_moved_while_being_put_in_is_retried_from_where_it_is(world):
+    driver, store = tracking(world)
+    store.other_slots = {700}
+    store.spool_at[7] = 700  # in another printer's slot
+    store.elsewhere[7] = SHELF
+    real = store.spool_location
+
+    async def read_then_restored(spool_id):
+        answer = await real(spool_id)
+        store.spool_at[spool_id] = SHELF  # the other printer puts it back meanwhile
+        store.elsewhere.pop(spool_id, None)
+        return answer
+
+    store.spool_location = read_then_restored
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == SHELF and store.originals == {}
+    assert "will retry" in driver.health()["last_location_error"]
+    store.spool_location = real
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == 900 and store.originals == {7: SHELF}
+    assert driver.health()["last_location_error"] is None

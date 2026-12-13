@@ -1509,8 +1509,12 @@ class Driver(BaseDriver):
                     original = current
                 # Saved as unfinished first, so a move that fails is retried.
                 await store.set_original(spool_id, original, finished=False)
-            if await store.move(spool_id, location, f"Put in {name}", expected=current):
-                await store.finish_placing(spool_id)
+            if not await store.move(spool_id, location, f"Put in {name}", expected=current):
+                # Moved meanwhile: start again from where it is now, at the next poll.
+                if spool_id not in placed:
+                    await store.forget_original(spool_id)
+                raise RuntimeError("moved while being put in its slot, will retry")
+            await store.finish_placing(spool_id)
 
         for spool_id in sorted(placed - set(desired.values())):
             await step(spool_id, lambda spool_id=spool_id: take_out(spool_id))
