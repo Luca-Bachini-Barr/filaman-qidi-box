@@ -2,7 +2,7 @@
 
 A [FilaMan](https://github.com/Fire-Devils/filaman-system) printer driver for the QIDI Box (for example on the QIDI Q2). It charges each spool for the filament its slot actually used, including across colour changes.
 
-**Nothing is installed on the printer.** The driver runs inside FilaMan and uses Moonraker's normal API. It reads the Box and the running job, and the only command it sends sets a slot's filament when you assign a spool.
+**Nothing is installed on the printer.** The driver runs inside FilaMan and uses Moonraker's normal API. It reads the Box and the running job, and the only command it sends sets a slot's filament when you assign a spool. Adding your filaments to the printer's list is optional and needs a one-time change on the printer (see below).
 
 ## What it does
 
@@ -14,6 +14,7 @@ A [FilaMan](https://github.com/Fire-Devils/filaman-system) printer driver for th
 - Restores that spool if the slot refills with the same filament, going by the colour, material and filament code on the printer. So an eject and reload needs no reassigning. If you select a different filament on the printer's screen within 10 minutes, the spool is released again.
 - Ignores the Box's filament details for a minute after the printer or Box powers up, because it first reports default filament for every slot.
 - Feeds FilaMan's AMS View with the Box's slots, temperature and humidity.
+- Optionally adds the filaments you have spools of to the printer's filament list, so the touchscreen and the Box show their real vendor and name.
 
 ## How usage is counted
 
@@ -58,6 +59,29 @@ The touchscreen and the Box both read `/home/qidi/QIDI_Client/resource/filament_
 ```
 
 Restart the printer so the touchscreen and Klipper load it. Then keep a copy of the whole file in Moonraker's config folder at `filament_custom/filament-0.4.json` (setting **Printer filament list**). The driver reads that copy each time you assign a spool, so your filaments are matched without a driver update. The name sent is the part after the vendor (`FILAMENT='PLA Matte'`), and the vendor is matched to the spool's brand (FilaMan's "ELEGOO" is Elegoo). Without the copy, or if it can't be read, the built-in list is used; leave the setting blank to always use it. The driver's health shows which as `filament_list_source`. Entries whose vendor or name contains a quote or line break are skipped, as they can't be sent in G-code.
+
+### Adding your filaments automatically
+
+With **Add my filaments to the printer** turned on, the driver checks the printer's list against the filaments you have spools of (archived spools don't count). It checks when it starts, then every 10 minutes. For each one the list lacks, it adds an entry:
+
+- **Vendor:** the printer's vendor for the spool's brand ("ELEGOO" is Elegoo). For a brand the printer doesn't know, it uses the brand's first word, in title case if it's all capitals ("SUNLU" becomes Sunlu). QIDI Studio sends only a preset's first word as its vendor.
+- **Name:** the material plus the words in the spool's name that make it a different filament (Matte, Silk+, Translucent, Wood, Galaxy, CF, 95A…), never its colour. "Matte Dark Green" PLA becomes `PLA Matte`, and FilaMan's "PLA+/Pro" becomes `PLA+`.
+- **Settings:** copied from the vendor's own entry of that material, otherwise from Generic's. The nozzle temperatures come from FilaMan when they're set, and the id is the next free `QFL` number from QFL72.
+- **Skipped:** a filament the vendor already has, a Generic or unbranded one, and one whose material the printer has no entry for (e.g. PA6).
+
+It then writes the list back through Moonraker, keeping the old one as `filament-0.4.previous.json`. It restarts Klipper, so the Box accepts the new filaments, then restarts the touchscreen app. All of this happens only while no print is running, and it checks again just before restarting anything. The driver's health shows the last check as `last_filament_sync`.
+
+**One-time printer setup (Q2).** Moonraker can only write inside its own folders, and it may only restart services listed in `moonraker.asvc`. So, as the `qidi` user (e.g. with a temporary `gcode_shell_command`):
+
+```sh
+cp /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json \
+   /home/qidi/printer_data/config/filament_custom/filament-0.4.json
+ln -sfn /home/qidi/printer_data/config/filament_custom/filament-0.4.json \
+   /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json
+echo qidi-client >> /home/qidi/printer_data/moonraker.asvc
+```
+
+Then restart Moonraker. A firmware update may put a plain file back in place of the link. The driver then still writes its copy, but the printer stops seeing additions, so redo the link. Without the `moonraker.asvc` line, the new filaments still work at once, but the touchscreen shows them only after the printer is next switched on.
 
 ## Install
 

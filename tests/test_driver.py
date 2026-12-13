@@ -104,6 +104,9 @@ class World:
         self.filament_list = None
         # Called while the list is being fetched, to change things meanwhile.
         self.during_list_fetch = None
+        self.uploads = {}
+        self.restarted = []
+        self.fail_touchscreen = False
         monkeypatch.setattr(module, "async_session_maker", lambda: FakeSession(self))
         world = self
 
@@ -144,6 +147,8 @@ class World:
                 world.requests.append(url)
                 if world.status is None:
                     raise OSError("printer off")
+                if url.endswith("/printer/info"):
+                    return Response({"state": "ready"})
                 if url.endswith("objects/list"):
                     return Response({"objects": world.objects})
                 if "/server/files/config/" in url:
@@ -156,9 +161,23 @@ class World:
                     return Response(None, raw=world.filament_list)
                 return Response({"status": copy.deepcopy(world.status)})
 
-            async def post(self, url, json):
+            async def post(self, url, json=None, files=None, data=None):
                 if world.fail_post:
                     raise OSError("printer off")
+                if url.endswith("/server/files/upload"):
+                    name, body, _type = files["file"]
+                    world.uploads[f"{data['path']}/{name}"] = module.json.loads(body)
+                    if name == "filament-0.4.json":
+                        world.filament_list = module.json.loads(body)
+                    return Response("ok", status_code=201)
+                if url.endswith("/printer/restart"):
+                    world.restarted.append("klipper")
+                    return Response("ok")
+                if "/machine/services/restart" in url:
+                    if world.fail_touchscreen:
+                        return Response(None, status_code=401)
+                    world.restarted.append(url.rsplit("=", 1)[1])
+                    return Response("ok")
                 assert url == "http://printer:7125/printer/gcode/script"
                 world.scripts.append(json["script"])
                 return Response("ok")
@@ -995,3 +1014,122 @@ def test_failed_printer_update_keeps_the_assignment(world):
     run(driver.send_filament_to_tray(0, 1, {"color": "68724D"}, spool_id=7))
     assert driver._assigned == {1: 7}
     assert driver.health()["last_printer_update"]["error"] == "printer off"
+
+
+# ---------------------------------------------------------------------- #
+# Adding your filaments to the printer's list                             #
+# ---------------------------------------------------------------------- #
+
+SYNC_LIST = {
+    "Generic PLA": {"type": "PLA", "filament_id": "QFA90", "filament_vendor": "Generic",
+                    "nozzle_temperature": [190, 240]},
+    "Generic PETG": {"type": "PETG", "filament_id": "QFG90", "filament_vendor": "Generic",
+                     "nozzle_temperature": [220, 270]},
+    "Elegoo PETG": {"type": "PETG", "filament_id": "QFL44", "filament_vendor": "Elegoo",
+                    "nozzle_temperature": [220, 270]},
+}
+
+
+def syncing(world, monkeypatch, owned, **config):
+    from qidi_box.sync import Owned
+
+    monkeypatch.setattr(module.asyncio, "sleep", _no_sleep)
+    world.filament_list = copy.deepcopy(SYNC_LIST)
+    driver = world.driver(sync_filaments=True, **config)
+
+    async def owned_filaments():
+        return [Owned(*item) for item in owned]
+
+    driver._owned_filaments = owned_filaments
+    return driver
+
+
+async def _no_sleep(_seconds):
+    return None
+
+
+def test_sync_is_off_unless_turned_on(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    driver._sync = False
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert world.uploads == {} and world.restarted == []
+    assert driver.health()["last_filament_sync"] is None
+
+
+def test_sync_adds_missing_filaments_and_reloads_the_printer(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [
+        ("ELEGOO", "Translucent Blue", "PETG", 230, 250),
+        ("ELEGOO", "Grey", "PETG", None, None),
+    ])
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert world.uploads["filament_custom/filament-0.4.previous.json"] == SYNC_LIST
+    written = world.uploads["filament_custom/filament-0.4.json"]
+    assert written["Elegoo PETG Translucent"]["filament_id"] == "QFL72"
+    assert written["Elegoo PETG Translucent"]["nozzle_temperature"] == [230, 250]
+    assert world.restarted == ["klipper", "qidi-client"]
+    sync = driver.health()["last_filament_sync"]
+    assert sync["result"] == "added"
+    assert sync["added"] == [{"filament": "Elegoo PETG Translucent", "id": "QFL72",
+                              "from": "ELEGOO Translucent Blue"}]
+    assert sync["klipper_restarted"] and sync["touchscreen_restarted"]
+    # Then nothing more to do until the next check.
+    world.restarted.clear()
+    run(driver._maybe_sync())
+    assert world.restarted == []
+    driver._next_sync = 0.0
+    run(driver._maybe_sync())
+    assert world.restarted == []
+    assert driver.health()["last_filament_sync"]["result"] == "up to date"
+
+
+def test_sync_waits_while_printing(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    world.status = status(state="printing", used=10.0, loaded="slot0")
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert world.uploads == {} and world.restarted == []
+    assert driver._next_sync > 0
+
+
+def test_sync_doesnt_restart_klipper_if_a_print_starts_meanwhile(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    run(driver._poll())
+    owned = driver._owned_filaments
+
+    async def starts_printing():
+        driver._tracker._in_job = True
+        return await owned()
+
+    driver._owned_filaments = starts_printing
+    run(driver._maybe_sync())
+    assert world.uploads == {} and world.restarted == []
+    assert driver.health()["last_filament_sync"]["result"] == "printer busy, will retry"
+
+
+def test_sync_without_a_list_copy(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    world.filament_list = None
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert world.uploads == {}
+    assert driver.health()["last_filament_sync"]["result"] == "no filament list copy on the printer"
+
+
+def test_sync_goes_on_if_the_touchscreen_cant_be_restarted(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")])
+    world.fail_touchscreen = True
+    run(driver._poll())
+    run(driver._maybe_sync())
+    sync = driver.health()["last_filament_sync"]
+    assert sync["result"] == "added" and sync["klipper_restarted"]
+    assert sync["touchscreen_restarted"] is False
+
+
+def test_sync_with_no_list_path_does_nothing(world, monkeypatch):
+    driver = syncing(world, monkeypatch, [("ELEGOO", "Translucent Blue", "PETG")],
+                     printer_filament_list="")
+    run(driver._poll())
+    run(driver._maybe_sync())
+    assert world.uploads == {} and driver.health()["last_filament_sync"] is None
