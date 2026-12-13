@@ -18,15 +18,25 @@ from app.core.database import async_session_maker
 MANAGED_BY = "qidi_box"
 ORIGINAL_KEY = "qidi_box_original_location_id"
 NO_LOCATION = "__none__"
+# Marks a spool whose original location is saved but that isn't in its slot's
+# location yet (the move failed, or FilaMan stopped): the move is tried again.
+UNFINISHED = "unfinished:"
+# Every printer's Box slot locations start with this.
+SLOT_PREFIX = "qidibox-p"
 
 
-def _location_param(location_id: int | None) -> str:
-    return NO_LOCATION if location_id is None else str(location_id)
+def _location_param(location_id: int | None, finished: bool = True) -> str:
+    value = NO_LOCATION if location_id is None else str(location_id)
+    return value if finished else UNFINISHED + value
 
 
 def _location_value(raw: str | None) -> int | None:
-    value = str(raw or "").strip()
+    value = str(raw or "").strip().removeprefix(UNFINISHED)
     return int(value) if value.isdigit() else None
+
+
+def _finished(raw: str | None) -> bool:
+    return not str(raw or "").strip().startswith(UNFINISHED)
 
 
 class DbLocations:
@@ -65,6 +75,22 @@ class DbLocations:
     async def our_location_ids(self) -> set[int]:
         async with async_session_maker() as db:
             return {location.id for location in await self._ours(db)}
+
+    async def any_slot_location_ids(self) -> set[int]:
+        """Every printer's Box slot locations made by this driver, this one's too."""
+        from app.models.location import Location
+        from sqlalchemy import func, select
+
+        async with async_session_maker() as db:
+            rows = await db.scalars(
+                select(Location).where(func.lower(func.trim(Location.identifier)).startswith(SLOT_PREFIX))
+            )
+            return {
+                location.id
+                for location in rows
+                if isinstance(location.custom_fields, dict)
+                and location.custom_fields.get("managed_by") == MANAGED_BY
+            }
 
     async def slot_location(self, slot: int, slot_index: str, name: str) -> int:
         """This slot's location, made (or renamed) as needed."""
@@ -144,9 +170,40 @@ class DbLocations:
             )
             return set(rows)
 
+    async def unfinished_spools(self) -> set[int]:
+        """Placed spools whose move into the slot's location hasn't happened yet."""
+        from app.models.printer_params import SpoolPrinterParam
+        from sqlalchemy import select
+
+        async with async_session_maker() as db:
+            rows = await db.execute(
+                select(SpoolPrinterParam.spool_id, SpoolPrinterParam.param_value).where(
+                    SpoolPrinterParam.printer_id == self.printer_id,
+                    SpoolPrinterParam.param_key == ORIGINAL_KEY,
+                )
+            )
+            return {spool_id for spool_id, value in rows if not _finished(value)}
+
     async def original(self, spool_id: int) -> int | None:
         param = await self._param(spool_id)
         return _location_value(param[1]) if param else None
+
+    async def original_elsewhere(self, spool_id: int) -> int | None:
+        """Where the spool was before another printer's Box slot, if that's known."""
+        from app.models.printer_params import SpoolPrinterParam
+        from sqlalchemy import select
+
+        async with async_session_maker() as db:
+            values = await db.scalars(
+                select(SpoolPrinterParam.param_value).where(
+                    SpoolPrinterParam.spool_id == spool_id,
+                    SpoolPrinterParam.printer_id != self.printer_id,
+                    SpoolPrinterParam.param_key == ORIGINAL_KEY,
+                )
+            )
+            for value in values:
+                return _location_value(value)
+        return None
 
     async def _param(self, spool_id: int):
         from app.models.printer_params import SpoolPrinterParam
@@ -164,7 +221,7 @@ class DbLocations:
             ).first()
             return (row.id, row.param_value) if row is not None else None
 
-    async def set_original(self, spool_id: int, location_id: int | None) -> None:
+    async def set_original(self, spool_id: int, location_id: int | None, finished: bool = True) -> None:
         from app.models.printer_params import SpoolPrinterParam
         from sqlalchemy import select
 
@@ -184,12 +241,18 @@ class DbLocations:
                         spool_id=spool_id,
                         printer_id=self.printer_id,
                         param_key=ORIGINAL_KEY,
-                        param_value=_location_param(location_id),
+                        param_value=_location_param(location_id, finished),
                     )
                 )
             else:
-                row.param_value = _location_param(location_id)
+                row.param_value = _location_param(location_id, finished)
             await db.commit()
+
+    async def finish_placing(self, spool_id: int) -> None:
+        """The spool is in its slot's location: no longer unfinished."""
+        param = await self._param(spool_id)
+        if param and not _finished(param[1]):
+            await self.set_original(spool_id, _location_value(param[1]))
 
     async def forget_original(self, spool_id: int) -> None:
         from app.models.printer_params import SpoolPrinterParam

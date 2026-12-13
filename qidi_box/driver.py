@@ -216,6 +216,8 @@ class Driver(BaseDriver):
         # the first time after the driver starts.
         self._located: dict[int, int] | None = None
         self._location_lock = asyncio.Lock()
+        # A pass that didn't finish: run the next one even if nothing changed.
+        self._locations_unfinished = False
         self._last_location_error: str | None = None
 
     def validate_config(self) -> None:
@@ -1405,68 +1407,111 @@ class Driver(BaseDriver):
         Only a change of assignment moves anything, so a spool you move yourself
         while it's in the Box stays where you put it. A spool goes back to where it
         was before only if it's still in a slot's location. Run after each poll and
-        each assignment; a failure is logged and tried again at the next poll.
-        With the setting off, spools left in slots' locations are moved back once.
+        each assignment. Each spool is handled on its own: one that fails is logged
+        and tried again at the next poll, and doesn't hold up the others. With the
+        setting off, spools left in slots' locations are moved back once.
         """
-        # Turned off: once after the driver starts, the spools it put in slots go
-        # back to where they were (nothing, if there are none).
-        if not self._track_locations and self._located is not None:
-            return
-        if self._track_locations and dict(self._assigned) == self._located:
-            return
+        if not self._locations_unfinished:
+            # Turned off: once after the driver starts, the spools it put in slots
+            # go back to where they were (nothing, if there are none).
+            if not self._track_locations and self._located is not None:
+                return
+            if self._track_locations and dict(self._assigned) == self._located:
+                return
         async with self._location_lock:
             desired = dict(self._assigned) if self._track_locations else {}
-            if desired == self._located:
+            if desired == self._located and not self._locations_unfinished:
                 return
             try:
-                await self._move_locations(desired, self._located)
+                errors = await self._move_locations(desired, self._located)
             except asyncio.CancelledError:
                 raise
             except Exception as err:
-                message = str(err) or type(err).__name__
+                errors = [str(err) or type(err).__name__]
+            # Whatever did change is announced, even if something else failed.
+            if self._locations.changed:
+                self._locations.changed = False
+                try:
+                    await event_bus.publish({"event": "spools_changed"})
+                    await event_bus.publish({"event": "locations_changed"})
+                except Exception as err:
+                    self._locations.changed = True
+                    errors.append(f"announcing the change: {str(err) or type(err).__name__}")
+            if errors:
+                message = "; ".join(errors)
                 if message != self._last_location_error:
                     logger.warning("QIDI Box printer %s: spool locations: %s", self.printer_id, message)
                 self._last_location_error = message
+                self._locations_unfinished = True
                 return
             self._located = desired
+            self._locations_unfinished = False
             self._last_location_error = None
-            if self._locations.changed:
-                self._locations.changed = False
-                await event_bus.publish({"event": "spools_changed"})
-                await event_bus.publish({"event": "locations_changed"})
 
-    async def _move_locations(self, desired: dict[int, int], before: dict[int, int] | None) -> None:
+    async def _move_locations(self, desired: dict[int, int], before: dict[int, int] | None) -> list[str]:
+        """Do one pass; returns what failed, one entry per spool."""
         store = self._locations
         placed = await store.placed_spools()
         if not desired and not placed:
-            return
+            return []
+        unfinished = await store.unfinished_spools()
         ours = await store.our_location_ids()
+        any_slot = await store.any_slot_location_ids()
         printer = await store.printer_name()
-        # Out of the Box: back to where it was, unless you've moved it since.
-        for spool_id in sorted(placed - set(desired.values())):
+        errors: list[str] = []
+
+        async def step(spool_id: int, action) -> None:
+            try:
+                await action()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                errors.append(f"spool {spool_id}: {str(err) or type(err).__name__}")
+
+        async def take_out(spool_id: int) -> None:
+            # Back to where it was, unless you've moved it since.
             exists, current = await store.spool_location(spool_id)
             if exists and current in ours:
                 await store.move(spool_id, await store.original(spool_id), f"Taken out of {printer}")
             await store.forget_original(spool_id)
+
         previous_slot = {spool: slot for slot, spool in (before or {}).items()}
-        for slot, spool_id in sorted(desired.items()):
+
+        async def put_in(slot: int, spool_id: int) -> None:
             name = f"{printer} - {_slot_name(slot)}"
             exists, current = await store.spool_location(spool_id)
             if not exists:
-                continue
-            if spool_id in placed:
+                return
+            if spool_id in placed and spool_id not in unfinished:
                 # Already in the Box. Moved only when it changed slot while the
                 # driver ran: after a restart, where you put it stands.
                 if before is None or previous_slot.get(spool_id) in (slot, None):
-                    continue
+                    return
                 if current in ours:
                     location = await store.slot_location(slot, _slot_index(slot), name)
                     await store.move(spool_id, location, f"Moved to {name}")
-                continue
+                return
             location = await store.slot_location(slot, _slot_index(slot), name)
-            # A slot's own location is never "where it was before".
-            await store.set_original(spool_id, current if current not in ours else None)
+            if spool_id not in placed:
+                # A Box slot's location is never "where it was before": a spool
+                # coming from another printer's slot takes over where it was before
+                # that.
+                if current in ours:
+                    original = None
+                elif current in any_slot:
+                    original = await store.original_elsewhere(spool_id)
+                else:
+                    original = current
+                # Saved as unfinished first, so a move that fails is retried.
+                await store.set_original(spool_id, original, finished=False)
             await store.move(spool_id, location, f"Put in {name}")
+            await store.finish_placing(spool_id)
+
+        for spool_id in sorted(placed - set(desired.values())):
+            await step(spool_id, lambda spool_id=spool_id: take_out(spool_id))
+        for slot, spool_id in sorted(desired.items()):
+            await step(spool_id, lambda slot=slot, spool_id=spool_id: put_in(slot, spool_id))
+        return errors
 
     # ------------------------------------------------------------------ #
     # Charging spools                                                     #

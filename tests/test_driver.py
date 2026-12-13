@@ -2193,8 +2193,12 @@ class FakeLocations:
         self.slot_ids = {}  # slot -> location id
         self.names = {}
         self.originals = {}
+        self.unfinished = set()
+        self.elsewhere = {}  # spool id -> original saved by another printer
+        self.other_slots = set()  # other printers' slot locations
         self.moves = []
         self.fail = None
+        self.fail_move = set()  # spool ids whose move fails
         self.changed = False
 
     async def printer_name(self):
@@ -2202,6 +2206,18 @@ class FakeLocations:
 
     async def our_location_ids(self):
         return set(self.slot_ids.values())
+
+    async def any_slot_location_ids(self):
+        return set(self.slot_ids.values()) | self.other_slots
+
+    async def unfinished_spools(self):
+        return set(self.unfinished)
+
+    async def original_elsewhere(self, spool_id):
+        return self.elsewhere.get(spool_id)
+
+    async def finish_placing(self, spool_id):
+        self.unfinished.discard(spool_id)
 
     async def slot_location(self, slot, slot_index, name):
         if self.fail:
@@ -2215,6 +2231,8 @@ class FakeLocations:
         return (spool_id in self.spool_at, self.spool_at.get(spool_id))
 
     async def move(self, spool_id, location_id, note):
+        if spool_id in self.fail_move:
+            raise OSError(f"can't move {spool_id}")
         if self.spool_at.get(spool_id) != location_id:
             self.spool_at[spool_id] = location_id
             self.moves.append((spool_id, location_id, note))
@@ -2227,11 +2245,16 @@ class FakeLocations:
     async def original(self, spool_id):
         return self.originals.get(spool_id)
 
-    async def set_original(self, spool_id, location_id):
+    async def set_original(self, spool_id, location_id, finished=True):
         self.originals[spool_id] = location_id
+        if finished:
+            self.unfinished.discard(spool_id)
+        else:
+            self.unfinished.add(spool_id)
 
     async def forget_original(self, spool_id):
         self.originals.pop(spool_id, None)
+        self.unfinished.discard(spool_id)
 
 
 SHELF = 5
@@ -2351,10 +2374,78 @@ def test_a_failed_move_is_retried_at_the_next_poll(world):
     store.fail = "database is locked"
     driver._assigned = {0: 7}
     run(driver._reconcile_locations())
-    assert driver.health()["last_location_error"] == "database is locked"
+    assert driver.health()["last_location_error"] == "spool 7: database is locked"
     store.fail = None
     run(driver._reconcile_locations())
     assert store.spool_at[7] == 900 and driver.health()["last_location_error"] is None
+
+
+def test_a_move_that_fails_after_saving_where_it_was_is_retried(world):
+    driver, store = tracking(world)
+    store.fail_move = {7}
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    assert store.originals == {7: SHELF} and store.unfinished == {7}
+    assert store.spool_at[7] == SHELF and "spool 7" in driver.health()["last_location_error"]
+    store.fail_move = set()
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == 900 and store.unfinished == set()
+    assert store.originals == {7: SHELF}  # still where it goes back to
+    assert driver.health()["last_location_error"] is None
+
+
+def test_one_spool_that_cant_go_back_doesnt_hold_up_the_others(world):
+    driver, store = tracking(world)
+    driver._assigned = {0: 7, 1: 9}
+    run(driver._reconcile_locations())
+    store.fail_move = {7}
+    driver._assigned = {}
+    run(driver._reconcile_locations())
+    assert store.spool_at[9] == 6 and store.spool_at[7] == 900
+    assert "spool 7" in driver.health()["last_location_error"]
+    store.fail_move = set()
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == SHELF and store.originals == {}
+
+
+def test_a_spool_put_back_after_a_failed_pass_is_still_placed(world):
+    driver, store = tracking(world, spools={7: SHELF, 8: None})
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    # 8 takes slot 0: 7 goes back to its shelf, but 8 can't be moved.
+    store.fail_move = {8}
+    driver._assigned = {0: 8}
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == SHELF
+    # 7 is put back in slot 0 before the next poll: the same assignment as before
+    # the failed pass, which must not be taken as nothing to do.
+    store.fail_move = set()
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == 900 and driver.health()["last_location_error"] is None
+
+
+def test_a_spool_from_another_printers_slot_keeps_its_real_home(world):
+    driver, store = tracking(world)
+    store.other_slots = {700}
+    store.spool_at[7] = 700  # still in the other printer's slot location
+    store.elsewhere[7] = SHELF
+    driver._assigned = {0: 7}
+    run(driver._reconcile_locations())
+    assert store.originals == {7: SHELF}
+    driver._assigned = {}
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == SHELF
+
+
+def test_changes_made_before_a_failure_are_announced(world):
+    driver, store = tracking(world)
+    store.fail_move = {9}
+    driver._assigned = {0: 7, 1: 9}
+    module.event_bus.events.clear()
+    run(driver._reconcile_locations())
+    assert store.spool_at[7] == 900
+    assert {"event": "spools_changed"} in module.event_bus.events
 
 
 def test_unknown_spools_are_skipped(world):
@@ -2362,3 +2453,13 @@ def test_unknown_spools_are_skipped(world):
     driver._assigned = {0: 77}
     run(driver._reconcile_locations())
     assert store.moves == [] and store.originals == {}
+
+
+def test_saved_locations_read_back():
+    from qidi_box import locations
+
+    for location_id in (None, 12):
+        for finished in (True, False):
+            raw = locations._location_param(location_id, finished)
+            assert locations._location_value(raw) == location_id
+            assert locations._finished(raw) is finished
