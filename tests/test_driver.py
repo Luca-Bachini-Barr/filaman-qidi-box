@@ -518,6 +518,26 @@ def test_filament_used_while_the_printer_was_out_of_reach_isnt_charged(world, cl
     assert driver.health()["unattributed_mm"] == 7000 - charged_mm
 
 
+def test_filament_is_still_charged_when_the_printer_answers_slowly(world, clock):
+    driver = world.driver()
+    get = driver._get
+
+    async def slow(path):
+        result = await get(path)
+        if "objects/query" in path:
+            clock[0] += 7
+        return result
+
+    driver._get = slow
+    for state, used in (("printing", 0), ("printing", 7000), ("complete", 7000)):
+        world.status = status(state, used, "slot0")
+        run(driver._poll())
+        clock[0] += 2
+    assert driver.health()["unattributed_mm"] == 0
+    grams = sum(abs(r["delta_weight_g"]) for r in world.recorded)
+    assert grams == pytest.approx(module.length_to_grams(7000, 1.75, 1.24))
+
+
 def test_missing_spool_is_skipped(world):
     driver = world.driver()
     world.spool = None

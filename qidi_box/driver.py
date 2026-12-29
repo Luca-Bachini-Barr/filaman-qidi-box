@@ -40,7 +40,8 @@ PRINT_POLL_SECONDS = 2.0
 IDLE_POLL_SECONDS = 10.0
 # After this long without a reading, filament used since the last one isn't charged,
 # as slots may have changed unseen. A single change takes about 18 seconds on a Q2,
-# so a shorter gap can't hide one.
+# so a shorter gap can't hide one. Measured between requests, so that a printer
+# that is only slow to answer still has its filament charged.
 GAP_SECONDS = 15.0
 # A slot must read empty this long, with no print running, before its spool is
 # released. A swapped spool then can't be charged for the old one's filament.
@@ -333,7 +334,7 @@ class Driver(BaseDriver):
         box = status.get("box_extras") or {}
         self._active_slot = parse_slot(box.get("loaded_slot"))
 
-        gap = self._read_at is not None and time.monotonic() - self._read_at > GAP_SECONDS
+        gap = self._read_at is not None and asked_at - self._read_at > GAP_SECONDS
         reports = self._tracker.update(
             state=self._state,
             filename=self._filename,
