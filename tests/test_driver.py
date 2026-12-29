@@ -499,6 +499,25 @@ def test_unassigned_slot_is_counted_not_charged(world):
     assert driver._assigned == {}
 
 
+@pytest.mark.parametrize(("seconds", "charged_mm"), [(2.0, 7000), (12.0, 7000), (60.0, 1000)])
+def test_filament_used_while_the_printer_was_out_of_reach_isnt_charged(world, clock, seconds, charged_mm):
+    driver = world.driver()
+    for used in (0, 1000):
+        world.status = status("printing", used, "slot0")
+        run(driver._poll())
+        clock[0] += 2
+    # Another slot could have printed most of this and gone again.
+    clock[0] += seconds - 2
+    world.status = status("printing", 7000, "slot0")
+    run(driver._poll())
+    clock[0] += 2
+    world.status = status("complete", 7000, "slot0")
+    run(driver._poll())
+    grams = sum(abs(r["delta_weight_g"]) for r in world.recorded)
+    assert grams == pytest.approx(module.length_to_grams(charged_mm, 1.75, 1.24))
+    assert driver.health()["unattributed_mm"] == 7000 - charged_mm
+
+
 def test_missing_spool_is_skipped(world):
     driver = world.driver()
     world.spool = None
@@ -1979,6 +1998,19 @@ def test_the_firmware_is_checked_again_later(world, monkeypatch, clock):
     run(driver._sync_safely())
     assert driver.health()["firmware"]["changed_from"]["mcu"] == "02.01.01.09"
     assert driver.health()["filament_list_link"]["state"] == "not linked"
+
+
+def test_nothing_is_written_to_the_printer_with_the_default_settings(world, clock):
+    driver = world.driver()
+    for _ in range(3):
+        run(driver._poll())
+        run(driver._sync_safely())
+        clock[0] += module.SYNC_SECONDS + 1
+    assert world.uploads == {} and world.scripts == [] and world.restarted == []
+    # A list copy added by hand is picked up at the next check.
+    world.filament_list = {"Elegoo PLA": {"type": "PLA", "filament_id": "QFL40", "filament_vendor": "Elegoo"}}
+    run(driver._sync_safely())
+    assert any(path.endswith(module.STATE_FILE) for path in world.uploads)
 
 
 def test_a_failed_firmware_check_is_retried(world, monkeypatch, clock):

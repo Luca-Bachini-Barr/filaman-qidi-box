@@ -3,9 +3,11 @@
   "name": "QIDI Box",
   "driver_key": "qidi_box",
   "plugin_type": "driver",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Tracks filament per QIDI Box slot on Moonraker printers such as the Q2. Charges each spool for what its slot used, sets a slot's colour and filament on the printer when you assign a spool, and can add the filaments you have spools of to the printer's filament list, setting the printer up for that itself if you let it.",
   "author": "Luca-Bachini-Barr",
+  "license": "MIT",
+  "icon": "icon.svg",
   "homepage": "https://github.com/Luca-Bachini-Barr/filaman-qidi-box",
   "dependencies": [],
   "config_schema": {
@@ -36,7 +38,7 @@
       "sync_filaments": {
         "type": "boolean",
         "title": "Add my filaments to the printer",
-        "description": "Add the filaments you have spools of to the printer's filament list when they're missing, then restart Klipper and the touchscreen to load it. Only while no print is running. Needs the one-time printer setup: turn on the next setting to have it done for you, or see the README.",
+        "description": "Add the filaments you have spools of to the printer's filament list when they're missing, then restart Klipper and the touchscreen to load it. Only while no print is running. Needs the one-time printer setup: turn on the next setting to have it done for you, or see docs/printer-filament-list.md in the plugin's repository.",
         "default": false
       },
       "auto_setup": {

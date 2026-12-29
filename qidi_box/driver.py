@@ -38,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 PRINT_POLL_SECONDS = 2.0
 IDLE_POLL_SECONDS = 10.0
+# After this long without a reading, filament used since the last one isn't charged,
+# as slots may have changed unseen. A single change takes about 18 seconds on a Q2,
+# so a shorter gap can't hide one.
+GAP_SECONDS = 15.0
 # A slot must read empty this long, with no print running, before its spool is
 # released. A swapped spool then can't be charged for the old one's filament.
 RELEASE_AFTER_SECONDS = 30.0
@@ -67,14 +71,14 @@ KLIPPER_READY_SECONDS = 90.0
 KLIPPER_QUEUE_SECONDS = 150.0
 RESTART_SEEN_POLLS = 8
 # The touchscreen app, which reads the list when it starts. Moonraker may restart it
-# once it is in moonraker.asvc (see the README).
+# once it is in moonraker.asvc (see docs/printer-filament-list.md).
 TOUCHSCREEN_SERVICE = "qidi-client"
 # Next to the list copy: the firmware fingerprint the link was last confirmed on.
 STATE_FILE = "filaman-qidi-box.json"
 NOT_LINKED = (
     "the printer isn't using the filament list copy (a firmware update may have "
     "replaced the link: turn on 'Set up and repair the printer automatically', or "
-    "redo the one-time setup in the README)"
+    "redo the one-time setup in docs/printer-filament-list.md)"
 )
 SYNC_ACTION = {
     "action": "sync_filaments_now",
@@ -159,6 +163,8 @@ class Driver(BaseDriver):
         self._client: httpx.AsyncClient | None = None
         self._task: asyncio.Task | None = None
         self._tracker = UsageTracker(printer_id)
+        # When the last reading given to the tracker was asked for.
+        self._read_at: float | None = None
         self._connected = False
         self._last_error: str | None = None
         self._last_success_at: str | None = None
@@ -316,6 +322,7 @@ class Driver(BaseDriver):
             "webhooks=state",
         ]
         query += [quote(f"box_stepper slot{slot}") for slot in self._steppers]
+        asked_at = time.monotonic()
         result = await self._get("/printer/objects/query?" + "&".join(query))
         status = result["status"]
         self._status = status
@@ -326,6 +333,7 @@ class Driver(BaseDriver):
         box = status.get("box_extras") or {}
         self._active_slot = parse_slot(box.get("loaded_slot"))
 
+        gap = self._read_at is not None and time.monotonic() - self._read_at > GAP_SECONDS
         reports = self._tracker.update(
             state=self._state,
             filename=self._filename,
@@ -333,7 +341,9 @@ class Driver(BaseDriver):
             print_duration=float(job.get("print_duration") or 0.0),
             loaded_slot=box.get("loaded_slot"),
             job_id=str(int(time.time())),
+            gap=gap,
         )
+        self._read_at = asked_at
         await self._send_reports(self._retry + reports)
 
         # Without its Box the printer still holds the last filaments, which must
@@ -821,6 +831,12 @@ class Driver(BaseDriver):
             return
         now = time.monotonic()
         if now >= self._next_firmware_check:
+            if not (self._sync or self._auto_setup) and await self._read_list() is None:
+                # No list copy, and not asked to make one: there is no link to check,
+                # and nothing to write on the printer.
+                self._next_firmware_check = self._next_link_check = now + SYNC_SECONDS
+                self._link_due = False
+                return
             await self._check_firmware()
         retry = self._list_linked is not True and now >= self._next_link_check
         if not (force or self._link_due or retry):
@@ -1076,8 +1092,8 @@ class Driver(BaseDriver):
 
         Runs when the driver starts and every SYNC_SECONDS after, only with no print
         running, and sooner after a failure. The list is written through Moonraker,
-        so the printer's own list must be a link to the copy (see the README). The
-        touchscreen app and then Klipper are restarted to load it. A reload that
+        so the printer's own list must be a link to the copy (see
+        docs/printer-filament-list.md). The touchscreen app and then Klipper are restarted to load it. A reload that
         couldn't be done is retried at the next check, even with nothing new to add.
         """
         if not self._sync or not self._filament_list:

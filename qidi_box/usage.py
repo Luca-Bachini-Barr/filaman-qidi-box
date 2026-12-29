@@ -94,8 +94,13 @@ class UsageTracker:
         print_duration: float,
         loaded_slot: object,
         job_id: str,
+        gap: bool = False,
     ) -> list[Report]:
-        """Take one reading of the printer and return anything now due."""
+        """Take one reading of the printer and return anything now due.
+
+        ``gap`` says readings were missed for long enough before this one that slots
+        may have changed unseen, whichever slot is loaded now.
+        """
         slot = parse_slot(loaded_slot)
         active = state in ACTIVE_STATES
         reports: list[Report] = []
@@ -118,7 +123,7 @@ class UsageTracker:
         # A reprint of the same file is told apart by its print time starting again.
         same_job = (not filename or filename == self._filename) and print_duration >= self._last_duration - 1
         if active or (state in FINAL_STATES and same_job and filament_used >= self._last_used - 500):
-            reports += self._apply(filament_used, slot)
+            reports += self._apply(filament_used, slot, gap)
             self._last_duration = print_duration
         if not active:
             reports += self._finish()
@@ -146,13 +151,17 @@ class UsageTracker:
         # Anything used before we saw this job can't be placed on a slot.
         self.resumed_mid_job = filament_used > 0
 
-    def _apply(self, filament_used: float, slot: int | None) -> list[Report]:
+    def _apply(self, filament_used: float, slot: int | None, gap: bool) -> list[Report]:
         delta = filament_used - self._last_used
         self._last_used = filament_used
         previous = self._slot
         reports: list[Report] = []
 
-        if slot == previous:
+        if gap:
+            # Other slots may have fed and gone again since the last reading, even
+            # if the same one is loaded now.
+            charge_to = None
+        elif slot == previous:
             charge_to = slot
         elif slot is None:
             # Unloading: anything still moving belongs to the slot being unloaded.

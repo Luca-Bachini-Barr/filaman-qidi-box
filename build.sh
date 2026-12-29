@@ -13,7 +13,7 @@ from pathlib import Path
 
 with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as archive:
     for path in sorted(Path("qidi_box").iterdir()):
-        if path.suffix in {".py", ".json"}:
+        if path.suffix in {".py", ".json", ".svg"}:
             archive.write(path)
 PY
 echo "$out"
