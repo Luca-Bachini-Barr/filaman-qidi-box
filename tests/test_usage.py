@@ -180,6 +180,44 @@ def test_missed_slot_change_is_not_charged_to_either_spool():
     assert tracker.unattributed_mm == 200
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [("slot0", "slot0"), ("slot0", "slot2"), ("slot0", "slot16"), ("slot16", "slot2")],
+)
+def test_filament_used_during_a_gap_is_not_charged(before, after):
+    tracker = UsageTracker(1)
+    reports = replay(
+        tracker,
+        [
+            reading("printing", 0, "slot0"),
+            reading("printing", 1000, "slot0"),
+            reading("printing", 1000, before),
+            {**reading("printing", 7000, after), "gap": True},
+            reading("printing", 7040, "slot2"),
+            reading("complete", 7040, "slot2"),
+        ],
+    )
+    charged = totals(reports)
+    assert charged[0] == 1000
+    # Only what moved after the gap, and only where the slot was known.
+    assert charged.get(2, 0) == (40 if after != "slot0" else 0)
+    assert tracker.unattributed_mm == (6000 if after != "slot0" else 6040)
+
+
+def test_a_job_that_ends_during_a_gap_is_charged_up_to_the_gap():
+    tracker = UsageTracker(1)
+    reports = replay(
+        tracker,
+        [
+            reading("printing", 0, "slot0"),
+            reading("printing", 1000, "slot0"),
+            {**reading("complete", 7000, "slot0"), "gap": True},
+        ],
+    )
+    assert totals(reports) == {0: 1000}
+    assert tracker.unattributed_mm == 6000
+
+
 def test_filament_moving_with_nothing_loaded_goes_to_the_loading_slot():
     tracker = UsageTracker(1)
     reports = replay(

@@ -6,7 +6,7 @@ offers: /home/qidi/QIDI_Client/resource/filament_config/filament-0.4.json on a Q
 This is a copy of that list as {vendor: [(name, type)]}. A name the printer doesn't
 know could leave the slot without a filament, so only names from here are sent.
 
-The stock list can be extended on the printer (see the README). The driver then
+The stock list can be extended on the printer (see docs/printer-filament-list.md). The driver then
 reads the printer's own list through Moonraker (`parse_printer_list`) and matches
 against that; this copy is used when it can't. It holds only QIDI's stock list, so
 a printer that hasn't been extended is never sent a filament it doesn't have.
