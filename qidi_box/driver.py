@@ -321,6 +321,7 @@ class Driver(BaseDriver):
             "print_stats=state,filename,filament_used,print_duration",
             "box_extras",
             "webhooks=state",
+            "multi_color_controller=task",
         ]
         query += [quote(f"box_stepper slot{slot}") for slot in self._steppers]
         asked_at = time.monotonic()
@@ -343,6 +344,7 @@ class Driver(BaseDriver):
             loaded_slot=box.get("loaded_slot"),
             job_id=str(int(time.time())),
             gap=gap,
+            step=((status.get("multi_color_controller") or {}).get("task") or {}).get("current_step"),
         )
         self._read_at = asked_at
         await self._send_reports(self._retry + reports)

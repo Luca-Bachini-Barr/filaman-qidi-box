@@ -538,6 +538,16 @@ def test_filament_is_still_charged_when_the_printer_answers_slowly(world, clock)
     assert grams == pytest.approx(module.length_to_grams(7000, 1.75, 1.24))
 
 
+def test_the_printers_change_step_reaches_the_accounting(world):
+    driver = world.driver()
+    for used, step in ((0, ""), (500, ""), (500, "BOX_UNLOAD"), (480, "BOX_UNLOAD"), (480, "")):
+        world.status = {**status("printing", used, "slot0"),
+                        "multi_color_controller": {"task": {"current_step": step}}}
+        world.status["print_stats"]["print_duration"] = 500
+        run(driver._poll())
+    assert driver.health()["net_mm"] == {"0-0": 500}
+
+
 def test_missing_spool_is_skipped(world):
     driver = world.driver()
     world.spool = None

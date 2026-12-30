@@ -46,13 +46,16 @@ def captured_readings():
         record = json.loads(line)
         if "status" in record:
             job = record["status"]["print_stats"]
-            yield reading(
-                job["state"],
-                job["filament_used"],
-                record["status"]["box_extras"]["loaded_slot"],
-                job["filename"],
-                job["print_duration"],
-            )
+            yield {
+                **reading(
+                    job["state"],
+                    job["filament_used"],
+                    record["status"]["box_extras"]["loaded_slot"],
+                    job["filename"],
+                    job["print_duration"],
+                ),
+                "step": record["status"]["multi_color_controller"]["task"]["current_step"],
+            }
 
 
 @pytest.mark.parametrize(
@@ -69,17 +72,19 @@ def test_length_to_grams():
     assert length_to_grams(1000, 2.85, 1.0) == pytest.approx(6.38, abs=0.01)
 
 
-def test_real_print_matches_printer_history():
-    """Each spool is charged its net use, and the total matches the printer's job."""
+def test_real_print_leaves_out_filament_moved_to_change_slots():
+    """The printer's own total is 2669.0 mm: too low, as it takes off each pull-back."""
     tracker = UsageTracker(1)
     reports = replay(tracker, captured_readings())
 
     charged = totals(reports)
-    assert charged[0] == pytest.approx(1984.7, abs=0.1)
-    assert charged[2] == pytest.approx(593.5, abs=0.1)
-    assert charged[3] == pytest.approx(90.8, abs=0.1)
+    # Slot 0 was loaded twice, the others once.
+    assert charged[0] == pytest.approx(1984.7 + 2 * 150 - 25, abs=0.1)
+    assert charged[2] == pytest.approx(593.5 + 150 - 25, abs=0.1)
+    assert charged[3] == pytest.approx(90.8 + 150 - 25, abs=0.1)
     assert set(charged) == {0, 2, 3}
-    assert sum(charged.values()) == pytest.approx(2669.0, abs=0.1)
+    # The slicer planned 2920 mm. The printer purges about 275 mm more before it starts.
+    assert sum(charged.values()) == pytest.approx(2920 + 275, abs=5)
     assert tracker.unattributed_mm == 0
     assert not tracker.in_job
     assert len({report.key for report in reports}) == len(reports)
@@ -99,7 +104,7 @@ def test_real_print_never_over_reports():
 
 def test_real_print_every_reading_stays_within_final_use():
     """Replayed up to any point, nothing is charged beyond the slot's final total."""
-    finals = {0: 1984.7, 2: 593.5, 3: 90.8}
+    finals = {0: 2259.7, 2: 718.5, 3: 215.8}
     tracker = UsageTracker(1)
     charged = {}
     for item in captured_readings():
@@ -108,42 +113,95 @@ def test_real_print_every_reading_stays_within_final_use():
             assert charged[report.slot] <= finals[report.slot] + 0.1
 
 
-def test_running_report_holds_back_for_the_unload():
+def test_running_report_holds_back_for_retractions():
     tracker = UsageTracker(1)
     reports = replay(
         tracker,
         [
             reading("printing", 0, "slot0"),
-            reading("printing", 600, "slot0"),
+            reading("printing", HOLDBACK_MM + MIN_REPORT_MM - 1, "slot0"),
             reading("printing", HOLDBACK_MM + MIN_REPORT_MM, "slot0"),
         ],
     )
     assert [r.length_mm for r in reports] == [MIN_REPORT_MM]
 
-    # The unload retracts, then the slot empties: only what's left is charged.
+    # A retraction before the cut comes off; the pull-back after it doesn't.
     reports = replay(
         tracker,
         [
-            reading("printing", 550, "slot0", duration=800),
-            reading("printing", 550, "slot16", duration=801),
+            reading("printing", 540, "slot0", duration=800),
+            reading("printing", 510, "slot0", duration=801),
+            reading("printing", 390, "slot0", duration=802),
+            reading("printing", 390, "slot16", duration=803),
         ],
     )
-    assert [r.length_mm for r in reports] == [50]
+    assert [r.length_mm for r in reports] == [40]
 
 
-def test_unload_past_reported_amount_charges_nothing_more():
+def test_a_slot_change_moves_filament_without_charging_it():
+    tracker = UsageTracker(1)
+    reports = replay(
+        tracker,
+        [
+            reading("printing", 0, "slot0"),
+            reading("printing", 400, "slot0"),
+            # Printing's last 20 mm shows only once the change has begun, and counts.
+            {**reading("printing", 420, "slot0"), "step": "BOX_CUT"},
+            # In small moves too, which would pass for ordinary retractions.
+            {**reading("printing", 410, "slot0", duration=421), "step": "BOX_UNLOAD"},
+            {**reading("printing", 270, "slot0", duration=422), "step": "BOX_UNLOAD"},
+            {**reading("printing", 270, "slot16", duration=423), "step": "BOX_LOAD"},
+            {**reading("printing", 270, "slot1", duration=424), "step": "BOX_LOAD"},
+            {**reading("printing", 295, "slot1", duration=425), "step": "BOX_LOAD"},
+            # The purge after the load counts.
+            {**reading("printing", 400, "slot1", duration=426), "step": ""},
+            reading("complete", 400, "slot1", duration=427),
+        ],
+    )
+    assert totals(reports) == {0: 420, 1: 105}
+    assert tracker.unattributed_mm == 0
+
+
+def test_the_undercount_doesnt_come_back_over_many_changes():
+    """100 changes, each slot printing 200 mm a time: 150 mm of each used to be lost."""
+    tracker = UsageTracker(1)
+    used, clock, readings = 0.0, 0, []
+
+    def add(moved, slot, step=""):
+        nonlocal used, clock
+        used += moved
+        clock += 2
+        readings.append({**reading("printing", used, slot, duration=clock), "step": step})
+
+    add(0, "slot0")
+    for change in range(100):
+        slot = f"slot{change % 2}"
+        add(200, slot)
+        add(0, slot, "BOX_CUT")
+        add(-30, slot, "BOX_UNLOAD")
+        add(-120, slot, "BOX_UNLOAD")
+        add(0, "slot16", "BOX_LOAD")
+        new = f"slot{(change + 1) % 2}"
+        add(0, new, "BOX_LOAD")
+        add(25, new, "BOX_LOAD")
+        add(0, new)
+    assert totals(replay(tracker, readings)) == {0: 10000, 1: 10000}
+
+
+def test_the_final_unload_reports_no_step_and_is_not_credited():
     tracker = UsageTracker(1)
     reports = replay(
         tracker,
         [
             reading("printing", 0, "slot0"),
             reading("printing", 700, "slot0"),
-            reading("printing", 200, "slot0", duration=800),
-            reading("printing", 200, "slot16", duration=801),
-            reading("complete", 200, "slot16", duration=802),
+            reading("printing", 670, "slot0", duration=800),
+            reading("printing", 550, "slot0", duration=801),
+            reading("printing", 550, "slot16", duration=802),
+            reading("complete", 550, "slot16", duration=803),
         ],
     )
-    assert [r.length_mm for r in reports] == [500]
+    assert totals(reports) == {0: 700}
 
 
 def test_returning_to_a_slot_charges_only_the_new_use():
@@ -202,6 +260,21 @@ def test_filament_used_during_a_gap_is_not_charged(before, after):
     # Only what moved after the gap, and only where the slot was known.
     assert charged.get(2, 0) == (40 if after != "slot0" else 0)
     assert tracker.unattributed_mm == (6000 if after != "slot0" else 6040)
+
+
+def test_a_gap_between_two_slot_changes_is_still_unattributed():
+    tracker = UsageTracker(1)
+    reports = replay(
+        tracker,
+        [
+            reading("printing", 0, "slot0"),
+            {**reading("printing", 1000, "slot0"), "step": "BOX_LOAD"},
+            {**reading("printing", 7000, "slot0"), "step": "BOX_LOAD", "gap": True},
+            reading("complete", 7000, "slot0"),
+        ],
+    )
+    assert totals(reports) == {0: 1000}
+    assert tracker.unattributed_mm == 6000
 
 
 def test_a_job_that_ends_during_a_gap_is_charged_up_to_the_gap():
