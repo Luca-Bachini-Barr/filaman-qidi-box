@@ -173,7 +173,8 @@ class UsageTracker:
         self, filament_used: float, slot: int | None, gap: bool, moved_only: bool
     ) -> list[Report]:
         delta = filament_used - self._last_used
-        if moved_only or delta <= -PULL_BACK_MM:
+        # After a gap it isn't known what moved, so all of it is left unattributed.
+        if not gap and (moved_only or delta <= -PULL_BACK_MM):
             delta = 0.0
         self._last_used = filament_used
         previous = self._slot

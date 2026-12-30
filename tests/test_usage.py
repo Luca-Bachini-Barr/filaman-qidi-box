@@ -262,6 +262,21 @@ def test_filament_used_during_a_gap_is_not_charged(before, after):
     assert tracker.unattributed_mm == (6000 if after != "slot0" else 6040)
 
 
+def test_a_gap_between_two_slot_changes_is_still_unattributed():
+    tracker = UsageTracker(1)
+    reports = replay(
+        tracker,
+        [
+            reading("printing", 0, "slot0"),
+            {**reading("printing", 1000, "slot0"), "step": "BOX_LOAD"},
+            {**reading("printing", 7000, "slot0"), "step": "BOX_LOAD", "gap": True},
+            reading("complete", 7000, "slot0"),
+        ],
+    )
+    assert totals(reports) == {0: 1000}
+    assert tracker.unattributed_mm == 6000
+
+
 def test_a_job_that_ends_during_a_gap_is_charged_up_to_the_gap():
     tracker = UsageTracker(1)
     reports = replay(
