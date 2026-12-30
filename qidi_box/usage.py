@@ -3,8 +3,13 @@
 Pure logic, with no FilaMan or network code, so a recorded print can be replayed
 through it. What it relies on was measured on a real Q2 print:
 
-- ``print_stats.filament_used`` is signed. Each unload retracts about 150 mm while
-  the old slot still reads as loaded, and that filament goes back on the spool.
+- ``print_stats.filament_used`` is signed, and small retractions come back out of it.
+- Changing slots moves filament without using it. After the cut, the extruder pulls
+  the old filament back 150 mm (30, then 120) while its slot still reads as loaded.
+  The Box's own motor brings filament up again, unseen by ``filament_used``, and the
+  extruder feeds its last 25 mm to the cutter. None of that is counted: it would
+  take about 125 mm off the spool's use at every change. Left out, a print with 904
+  changes comes within 1% of its gcode for each colour.
 - ``box_extras.loaded_slot`` is ``slot16`` for about 18 s during a change, and no
   filament moves in that time.
 """
@@ -19,9 +24,15 @@ ACTIVE_STATES = {"printing", "paused"}
 # already been reset to zero.
 FINAL_STATES = {"complete", "cancelled", "error"}
 
+# What the printer reports it is doing while filament is cut, pulled back or brought
+# up. Filament moved in these steps isn't used.
+CHANGE_STEPS = {"BOX_CUT", "BOX_UNLOAD", "BOX_LOAD"}
+# The unload at the end of a print reports no step. It is told apart by its size:
+# printing never pulls back this much between readings (about 12 mm at most).
+PULL_BACK_MM = 25.0
 # FilaMan only ever subtracts, so filament reported too early can't be handed back
-# when an unload retracts it. A running slot keeps this much back until it settles.
-HOLDBACK_MM = 200.0
+# when it is retracted. A running slot keeps this much back until it settles.
+HOLDBACK_MM = 50.0
 # Don't report a running slot for less than this (about 1.5 g of PLA).
 MIN_REPORT_MM = 500.0
 DEFAULT_DENSITY_G_CM3 = 1.24
@@ -70,6 +81,7 @@ class UsageTracker:
         self._last_used = 0.0
         self._last_duration = 0.0
         self._slot: int | None = None
+        self._changing = False
         self._net: dict[int, float] = {}
         self._reported: dict[int, float] = {}
         self._sequence = 0
@@ -95,12 +107,18 @@ class UsageTracker:
         loaded_slot: object,
         job_id: str,
         gap: bool = False,
+        step: object = None,
     ) -> list[Report]:
         """Take one reading of the printer and return anything now due.
 
         ``gap`` says readings were missed for long enough before this one that slots
-        may have changed unseen, whichever slot is loaded now.
+        may have changed unseen, whichever slot is loaded now. ``step`` is the filament
+        change step the printer reports, if any.
         """
+        # Both readings must be in a change: the filament printed just before one, or
+        # purged just after it, counts.
+        was_changing, self._changing = self._changing, step in CHANGE_STEPS
+        moved_only = was_changing and self._changing
         slot = parse_slot(loaded_slot)
         active = state in ACTIVE_STATES
         reports: list[Report] = []
@@ -123,7 +141,7 @@ class UsageTracker:
         # A reprint of the same file is told apart by its print time starting again.
         same_job = (not filename or filename == self._filename) and print_duration >= self._last_duration - 1
         if active or (state in FINAL_STATES and same_job and filament_used >= self._last_used - 500):
-            reports += self._apply(filament_used, slot, gap)
+            reports += self._apply(filament_used, slot, gap, moved_only)
             self._last_duration = print_duration
         if not active:
             reports += self._finish()
@@ -151,8 +169,12 @@ class UsageTracker:
         # Anything used before we saw this job can't be placed on a slot.
         self.resumed_mid_job = filament_used > 0
 
-    def _apply(self, filament_used: float, slot: int | None, gap: bool) -> list[Report]:
+    def _apply(
+        self, filament_used: float, slot: int | None, gap: bool, moved_only: bool
+    ) -> list[Report]:
         delta = filament_used - self._last_used
+        if moved_only or delta <= -PULL_BACK_MM:
+            delta = 0.0
         self._last_used = filament_used
         previous = self._slot
         reports: list[Report] = []

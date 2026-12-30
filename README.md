@@ -8,7 +8,7 @@ The driver runs inside FilaMan and talks to the printer through Moonraker's norm
 
 - Shows the Box's slots, which are occupied, and their colour, and feeds FilaMan's AMS View with the Box's temperature and humidity.
 - Lets you assign a FilaMan spool to each slot from the spool's page. Assigning a spool to a new slot releases it from its old one.
-- Charges each slot's spool for the net filament it used during a print.
+- Charges each slot's spool for the filament it used during a print.
 - Sets the slot on the printer to match the spool you assign, so the touchscreen and QIDI Studio show your real spool.
 - Releases a slot's spool once the slot has read empty for 30 seconds with no print running, and restores it if the slot refills with the same filament. An eject and reload needs no reassigning.
 
@@ -43,9 +43,9 @@ The two that change files on the printer only do so while no print is running. R
 
 The figures come from `print_stats.filament_used`, converted to grams with the filament's diameter and density from FilaMan (1.75 mm and 1.24 g/cm³ if missing). `box_extras.loaded_slot` says which slot is feeding.
 
-- Retractions count. Each unload pulls about 150 mm back onto the spool, so the total is net.
+- Retractions come off the total, but filament moved to change slots isn't counted either way. At each change the printer pulls the old filament back about 150 mm and feeds the new one 25 mm to the cutter. Its own total takes that pull-back off as if it were unused, so **for a multi-colour print the printer's total is too low**, by about 125 mm per change.
 - Purge is charged to the slot that's feeding it, which is the newly loaded one.
-- A running slot reports in steps of at least 500 mm and holds back 200 mm, because FilaMan can't take a report back when the unload retracts. The rest is settled when the slot unloads or the print ends.
+- A running slot reports in steps of at least 500 mm and holds back 50 mm, because FilaMan can't take a report back when filament is retracted. The rest is settled when the slot unloads or the print ends.
 - **An undercount is better than the wrong spool.** Filament isn't charged to any spool, and is counted in the driver's health, when:
   - the driver couldn't read the printer for more than 15 seconds, as slots may have changed unseen (`unattributed_mm`)
   - the loaded slot jumped straight from one to another, so a reading was missed (`unattributed_mm`)
@@ -55,12 +55,11 @@ The figures come from `print_stats.filament_used`, converted to grams with the f
 
 ## Limitations
 
-- **Tested on one Q2 with one Box**, with complete multi-colour prints and a cancelled one. The charges matched the printer's job totals, but haven't been properly checked against a scale. A pause is covered by automated tests only. Auto refill, FilaMan restarting mid-print and more than one Box haven't been tried on a printer.
+- **Tested on one Q2 with one Box**, with complete multi-colour prints and a cancelled one. Worked out for a print with 904 changes, this way of counting comes within 1% of the print file for each colour, but it hasn't been properly checked against a scale. A pause is covered by automated tests only. Auto refill, FilaMan restarting mid-print and more than one Box haven't been tried on a printer.
 - **Two spools of identical filament:** the driver can't tell them apart, so swapping one for the other in a slot keeps charging the first. Assign the right spool on its page when you swap them.
 - **Changing a restored slot's filament:** after restoring a spool, the driver watches for a different filament for 10 minutes. A change on the printer's screen after that keeps the old spool assigned, so assign the right one on its page.
 - **FilaMan restarting while a slot is empty:** the spool waiting to be restored is forgotten, so you'd assign it again by hand.
-- **FilaMan restarting mid-print:** usage since its last report (up to about 700 mm, or 2 g) and anything printed while it was down isn't charged. The driver carries on from the current reading.
-- **Filament left below the cutter** at each change isn't counted, as the printer doesn't report it.
+- **FilaMan restarting mid-print:** usage since its last report (up to about 550 mm, or 1.6 g) and anything printed while it was down isn't charged. The driver carries on from the current reading.
 
 ## Setting the slot on the printer
 
